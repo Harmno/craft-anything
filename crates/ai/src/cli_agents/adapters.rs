@@ -15,6 +15,7 @@ mod hermes;
 mod kimi_code;
 mod maki;
 mod opencode;
+mod pi;
 mod zcode;
 pub use aider::Aider;
 pub use antigravity::Antigravity;
@@ -26,6 +27,7 @@ pub use hermes::Hermes;
 pub use kimi_code::KimiCode;
 pub use maki::Maki;
 pub use opencode::OpenCode;
+pub use pi::PiCli;
 pub use zcode::ZCode;
 
 /// What a run's arguments are built from.
@@ -361,6 +363,7 @@ impl AgentAdapters {
                 Arc::new(Devin),
                 Arc::new(KimiCode),
                 Arc::new(ZCode::new()),
+                Arc::new(PiCli),
             ],
         }
     }
