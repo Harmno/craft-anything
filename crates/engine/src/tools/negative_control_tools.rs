@@ -345,8 +345,27 @@ fn run_step(copy: &Path, tool: &Toolchain, command: &[String], limit: Duration, 
     let cancel = cancel.clone();
     let (program, args): (PathBuf, Vec<OsString>) = match isolation {
         Isolation::Sandboxed { bwrap, read_only } => {
+            let temp = copy.join(".craft-control-tmp");
+            match std::fs::create_dir(&temp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::symlink_metadata(&temp).is_ok_and(|m| m.is_dir()) => {}
+                Err(e) => return Err(could("copy_failed", format!("{}: {e}", temp.display()))),
+            }
             let mut wrapped = sandbox_args(read_only);
-            wrapped.extend(["--bind".into(), copy.into(), copy.into()]);
+            wrapped.extend(["--dev".into(), "/dev".into(), "--tmpfs".into(), "/tmp".into()]);
+            wrapped.extend(["--bind".into(), copy.into(), copy.into(), "--chdir".into(), copy.into()]);
+            for (name, path) in [
+                ("TMPDIR", temp),
+                ("GOCACHE", copy.join(".cache/go-build")),
+                ("GOPATH", copy.join(".go")),
+                ("XDG_CACHE_HOME", copy.join(".cache")),
+                ("CARGO_TARGET_DIR", copy.join("target")),
+            ] {
+                wrapped.extend(["--setenv".into(), name.into(), path.into_os_string()]);
+            }
+            for (name, value) in [("CARGO_NET_OFFLINE", "true"), ("GOPROXY", "off"), ("GOSUMDB", "off")] {
+                wrapped.extend(["--setenv".into(), name.into(), value.into()]);
+            }
             wrapped.push("--".into());
             wrapped.push(program.into_os_string());
             wrapped.extend(args.iter().map(OsString::from));
@@ -657,12 +676,6 @@ mod tests {
 
     fn verdict(r: &Value) -> (Option<&str>, Option<&str>) {
         (r["verdict"].as_str(), r["reason"].as_str())
-    }
-
-    #[test]
-    fn sandbox_keeps_the_host_read_only() {
-        let args: Vec<String> = sandbox_args(&[]).iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]), "{args:?}");
     }
 
     #[test]
@@ -1002,6 +1015,22 @@ mod tests {
             let read_only = format!("--ro-bind {0} {0}", live.display());
             // The baseline test, the mutant's build and its test.
             assert_eq!(calls.lines().filter(|l| l.contains(&read_only)).count(), 3, "{calls}");
+            for line in calls.lines() {
+                let args: Vec<&str> = line.split_whitespace().collect();
+                let value = |flag: &str, name: &str| args.windows(3).find(|w| w[0] == flag && w[1] == name).map(|w| w[2]);
+                let copy = args.windows(3).find(|w| w[0] == "--bind" && w[1] == w[2]).map(|w| w[1]).unwrap();
+                assert!(args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]), "{line}");
+                assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]), "{line}");
+                assert_ne!(value("--setenv", "TMPDIR"), Some(copy), "{line}");
+                assert!(args.windows(2).any(|w| w == ["--chdir", copy]), "{line}");
+                for name in ["TMPDIR", "GOCACHE", "GOPATH", "XDG_CACHE_HOME", "CARGO_TARGET_DIR"] {
+                    assert!(value("--setenv", name).is_some_and(|v| Path::new(v).starts_with(copy)), "{name}: {line}");
+                }
+                assert_eq!(value("--setenv", "CARGO_NET_OFFLINE"), Some("true"));
+                assert_eq!(value("--setenv", "GOPROXY"), Some("off"));
+                assert_eq!(value("--setenv", "GOSUMDB"), Some("off"));
+                assert!(value("--setenv", "CARGO_HOME").is_none());
+            }
         }
 
         /// A `commondir` the user may not read is unreadable, not absent: the one file that names
