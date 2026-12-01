@@ -93,39 +93,92 @@ fn build_check_negative_control(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
     negative_control(&ws.app_dir(), &p, &ctx.cancel).map(ToolOutput::Value)
 }
 
+/// What the project and its repository may cost to read, shared by every walk of one control.
+struct Budget {
+    bytes: u64,
+    entries: usize,
+}
+
+impl Budget {
+    fn new() -> Budget {
+        Budget { bytes: MAX_BYTES, entries: MAX_ENTRIES }
+    }
+
+    fn too_large() -> Fail {
+        could("project_too_large", format!("The project and its repository have more than {MAX_ENTRIES} files and folders or {} MiB to read.", MAX_BYTES >> 20))
+    }
+
+    /// One more file or folder.
+    fn entry(&mut self) -> Result<(), Fail> {
+        self.entries = self.entries.checked_sub(1).ok_or_else(Budget::too_large)?;
+        Ok(())
+    }
+
+    /// `n` more bytes to read.
+    fn bytes(&mut self, n: u64) -> Result<(), Fail> {
+        self.bytes = self.bytes.checked_sub(n).ok_or_else(Budget::too_large)?;
+        Ok(())
+    }
+}
+
+/// A small text file of the repository's, read under the budget; None when it isn't there.
+fn read_git_text(path: &Path, budget: &mut Budget) -> Result<Option<String>, Fail> {
+    match craft_anything_platform::fs::read_file_capped(path, 64 * 1024) {
+        Ok(bytes) => {
+            budget.bytes(bytes.len() as u64)?;
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        Err(e) if e.code == ErrorCode::OverLimit => Err(Budget::too_large()),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The control with the isolation this host offers (see [`Isolation::detect`]).
 fn negative_control(app: &Path, p: &NegativeControlParams, cancel: &CancelToken) -> Result<Value, ToolError> {
     negative_control_with(app, p, cancel, Isolation::detect(app))
 }
 
-/// How the tests run: with the live project read-only to them, or only watched.
+/// How the tests run. They never run without a sandbox: a test can write to the live project by
+/// its absolute path, and noticing that afterwards doesn't undo it.
 #[derive(Clone)]
 enum Isolation {
     /// Through bubblewrap, with the live project and its git repository mounted read-only.
     Sandboxed { bwrap: PathBuf, read_only: Vec<PathBuf> },
-    /// No sandbox on this host: a write into the live tree is only detected afterwards.
-    DetectedOnly,
+    /// No usable sandbox on this host: nothing is run.
+    Unavailable,
+    /// Tests only: run directly, to exercise what happens when a run does reach the live tree.
+    #[cfg(test)]
+    Direct,
 }
 
 impl Isolation {
     fn detect(app: &Path) -> Isolation {
-        let Some(bwrap) = craft_anything_platform::which::which("bwrap") else { return Isolation::DetectedOnly };
+        let Some(bwrap) = craft_anything_platform::which::which("bwrap") else { return Isolation::Unavailable };
         let mut read_only = vec![std::fs::canonicalize(app).unwrap_or_else(|_| app.to_path_buf())];
-        read_only.extend(git_dirs(app).map(|(dirs, _)| dirs).unwrap_or_default());
+        read_only.extend(git_dirs(app, &mut Budget::new()).map(|(dirs, _)| dirs).unwrap_or_default());
         // Namespaces can be refused (containers, hardened kernels): try one before relying on it.
         let probe = Process::new(&bwrap).args(sandbox_args(&read_only)).args(["--", "true"]).timeout(Duration::from_secs(10)).label("the sandbox check").run();
         match probe {
             Ok(o) if o.success => Isolation::Sandboxed { bwrap, read_only },
-            _ => Isolation::DetectedOnly,
+            _ => Isolation::Unavailable,
         }
     }
 
     fn name(&self) -> &'static str {
         match self {
             Isolation::Sandboxed { .. } => "sandboxed",
-            Isolation::DetectedOnly => "detected_only",
+            Isolation::Unavailable => "none",
+            #[cfg(test)]
+            Isolation::Direct => "test_direct",
         }
     }
+}
+
+fn no_sandbox() -> Fail {
+    could(
+        "no_sandbox",
+        "No usable sandbox on this host (bubblewrap with user namespaces), so the project's tests were not run: they could write into the live project.",
+    )
 }
 
 /// bubblewrap's arguments up to the program: the machine as it is, with each of `read_only` laid
@@ -142,7 +195,7 @@ fn sandbox_args(read_only: &[PathBuf]) -> Vec<OsString> {
 fn negative_control_with(app: &Path, p: &NegativeControlParams, cancel: &CancelToken, isolation: Isolation) -> Result<Value, ToolError> {
     let mut copy_dir = None;
     let mut report = json!({"file": p.file, "isolation": isolation.name()});
-    let mut budget = MAX_BYTES;
+    let mut budget = Budget::new();
     let (result, before) = match tree(app, cancel, &mut budget) {
         Ok((entries, fingerprint)) => (run_control(app, &entries, p, cancel, &isolation, &mut copy_dir, &mut report), Some(fingerprint)),
         Err(fail) => (Err(fail), None),
@@ -152,7 +205,7 @@ fn negative_control_with(app: &Path, p: &NegativeControlParams, cancel: &CancelT
         let _ = std::fs::remove_dir_all(dir);
     }
     // The live project must be exactly as it was, whatever the verdict was.
-    let unchanged = before.and_then(|a| tree(app, cancel, &mut { MAX_BYTES }).ok().map(|(_, b)| a == b));
+    let unchanged = before.and_then(|a| tree(app, cancel, &mut Budget::new()).ok().map(|(_, b)| a == b));
     let (verdict, reason, why) = match result {
         Err(Fail::Tool(e)) => return Err(e),
         Ok(verdict) if unchanged == Some(true) => (verdict, None, None),
@@ -179,6 +232,9 @@ fn run_control(
     copy_dir: &mut Option<PathBuf>,
     report: &mut Value,
 ) -> Result<&'static str, Fail> {
+    if matches!(isolation, Isolation::Unavailable) {
+        return Err(no_sandbox());
+    }
     let tool = toolchains::found_in(app).ok_or_else(|| could("no_toolchain", "Craft Anything doesn't know how to test this kind of project."))?;
     report["toolchain"] = json!(tool.name);
     report["command"] = json!(tool.test.join(" "));
@@ -279,7 +335,9 @@ fn run_step(copy: &Path, tool: &Toolchain, command: &[String], limit: Duration, 
             wrapped.extend(args.iter().map(OsString::from));
             (bwrap.clone(), wrapped)
         }
-        Isolation::DetectedOnly => (program, args.iter().map(OsString::from).collect()),
+        Isolation::Unavailable => return Err(no_sandbox()),
+        #[cfg(test)]
+        Isolation::Direct => (program, args.iter().map(OsString::from).collect()),
     };
     let out = Process::new(&program)
         .args(&args)
@@ -354,7 +412,7 @@ struct Entry {
 /// A link inside the project that names a file inside it is read as that file, so the copy has no
 /// links. One that leads outside the project (or into `.git`), or to anything but a file, is
 /// refused: a test run in the copy could write through it into the live tree.
-fn tree(root: &Path, cancel: &CancelToken, budget: &mut u64) -> Result<(Vec<Entry>, String), Fail> {
+fn tree(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<(Vec<Entry>, String), Fail> {
     let unreadable = |what: &Path, e: std::io::Error| could("project_unreadable", format!("{}: {e}", what.display()));
     let canonical = std::fs::canonicalize(root).map_err(|e| unreadable(root, e))?;
     let mut entries = Vec::new();
@@ -392,14 +450,11 @@ fn tree(root: &Path, cancel: &CancelToken, budget: &mut u64) -> Result<(Vec<Entr
             if !is_dir && !meta.is_file() {
                 continue;
             }
-            let too_large = || could("project_too_large", format!("The project has more than {MAX_ENTRIES} files or {} MiB to copy.", MAX_BYTES >> 20));
+            budget.entry()?;
             if is_dir {
                 stack.push(rel.clone());
             } else {
-                *budget = budget.checked_sub(meta.len()).ok_or_else(too_large)?;
-            }
-            if entries.len() >= MAX_ENTRIES {
-                return Err(too_large());
+                budget.bytes(meta.len())?;
             }
             let hash = if is_dir { String::new() } else { hash_file(&source, meta.len()).map_err(|e| unreadable(&rel, e))? };
             entries.push(Entry { rel, is_dir, len: meta.len(), hash, source, link });
@@ -431,21 +486,21 @@ fn hash_file(path: &Path, len: u64) -> std::io::Result<String> {
 
 /// The git repository directories of the project: the one `.git` is (or names, for a worktree's
 /// `.git` file) and its common one, with the text of a `.git` file. None without a `.git`.
-fn git_dirs(root: &Path) -> Result<(Vec<PathBuf>, Option<String>), Fail> {
+fn git_dirs(root: &Path, budget: &mut Budget) -> Result<(Vec<PathBuf>, Option<String>), Fail> {
     let dot = root.join(".git");
     let Ok(meta) = std::fs::metadata(&dot) else { return Ok((Vec::new(), None)) };
     let (mut dirs, mut file_text) = (Vec::new(), None);
     if meta.is_dir() {
         dirs.push(dot);
     } else {
-        let text = std::fs::read_to_string(&dot).map_err(|e| could("project_unreadable", format!("{}: {e}", dot.display())))?;
+        let text = read_git_text(&dot, budget)?.ok_or_else(|| could("project_unreadable", format!("{} can't be read.", dot.display())))?;
         if let Some(named) = text.trim().strip_prefix("gitdir:") {
             dirs.push(root.join(named.trim()));
         }
         file_text = Some(text);
     }
     if let Some(dir) = dirs.first().cloned()
-        && let Ok(common) = std::fs::read_to_string(dir.join("commondir"))
+        && let Some(common) = read_git_text(&dir.join("commondir"), budget)?
     {
         dirs.push(dir.join(common.trim()));
     }
@@ -461,9 +516,9 @@ fn stopped(cancel: &CancelToken) -> Result<(), Fail> {
 /// refs and config, and of every file under `refs/`, in the repository (see [`git_dirs`]). Bytes
 /// read count against the same `budget` as the project's files, and a stop request ends the walk.
 /// `.git` itself is never copied.
-fn git_state(root: &Path, cancel: &CancelToken, budget: &mut u64) -> Result<String, Fail> {
+fn git_state(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<String, Fail> {
     let unreadable = |what: &Path, e: std::io::Error| could("project_unreadable", format!("{}: {e}", what.display()));
-    let (dirs, file_text) = git_dirs(root)?;
+    let (dirs, file_text) = git_dirs(root, budget)?;
     if dirs.is_empty() && file_text.is_none() {
         return Ok("git: none\n".into());
     }
@@ -471,36 +526,33 @@ fn git_state(root: &Path, cancel: &CancelToken, budget: &mut u64) -> Result<Stri
     if let Some(text) = &file_text {
         out.push_str(&format!(".git file: {}\n", sha256_hex(text.as_bytes())));
     }
-    let mut seen = 0usize;
     for dir in &dirs {
-        let mut files: Vec<PathBuf> = ["HEAD", "index", "packed-refs", "config"].iter().map(|n| dir.join(n)).collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for name in ["HEAD", "index", "packed-refs", "config"] {
+            budget.entry()?;
+            files.push(dir.join(name));
+        }
         let mut stack = vec![dir.join("refs")];
         while let Some(folder) = stack.pop() {
             let Ok(read) = std::fs::read_dir(&folder) else { continue };
             for item in read {
                 stopped(cancel)?;
                 let item = item.map_err(|e| unreadable(&folder, e))?;
+                // Folders count too: a tree of empty ones is no smaller a cost.
+                budget.entry()?;
                 match item.file_type() {
                     Ok(t) if t.is_dir() => stack.push(item.path()),
                     Ok(_) => files.push(item.path()),
                     Err(e) => return Err(unreadable(&item.path(), e)),
                 }
-                if files.len() > MAX_ENTRIES {
-                    return Err(could("project_too_large", "The project's git repository has too many refs to fingerprint."));
-                }
             }
         }
         files.sort();
-        seen += files.len();
-        if seen > MAX_ENTRIES {
-            return Err(could("project_too_large", "The project's git repository has too many refs to fingerprint."));
-        }
         for file in files {
             stopped(cancel)?;
             let state = match std::fs::metadata(&file) {
                 Ok(m) if m.is_file() => {
-                    *budget =
-                        budget.checked_sub(m.len()).ok_or_else(|| could("project_too_large", "The project's git repository is too big to fingerprint."))?;
+                    budget.bytes(m.len())?;
                     hash_file(&file, m.len()).map_err(|e| unreadable(&file, e))?
                 }
                 _ => "-".to_string(),
@@ -552,13 +604,14 @@ mod tests {
 
     fn control(app: &Path, find: &str, replace: &str, secs: Option<u64>) -> Value {
         let p = NegativeControlParams { file: "src/lib.rs".into(), find: find.into(), replace: replace.into(), timeout_secs: secs };
-        negative_control(app, &p, &CancelToken::default()).unwrap()
+        negative_control_with(app, &p, &CancelToken::default(), Isolation::Direct).unwrap()
     }
 
-    /// The control with no sandbox, as on a host without one: the live tree is only watched.
-    fn control_detected_only(app: &Path, find: &str, replace: &str) -> Value {
+    /// The control run directly, which the tool never does: for what happens when a test run does
+    /// reach the live tree.
+    fn control_direct(app: &Path, find: &str, replace: &str) -> Value {
         let p = NegativeControlParams { file: "src/lib.rs".into(), find: find.into(), replace: replace.into(), timeout_secs: None };
-        negative_control_with(app, &p, &CancelToken::default(), Isolation::DetectedOnly).unwrap()
+        negative_control_with(app, &p, &CancelToken::default(), Isolation::Direct).unwrap()
     }
 
     fn verdict(r: &Value) -> (Option<&str>, Option<&str>) {
@@ -594,7 +647,7 @@ mod tests {
         assert_eq!(reason("add", "add"), json!("mutation_no_effect"));
         assert_eq!(reason("a", "b"), json!("mutation_no_effect"), "text that appears more than once");
         let outside = NegativeControlParams { file: "../lib.rs".into(), find: "add".into(), replace: "sum".into(), timeout_secs: None };
-        let r = negative_control(d.path(), &outside, &CancelToken::default()).unwrap();
+        let r = negative_control_with(d.path(), &outside, &CancelToken::default(), Isolation::Direct).unwrap();
         assert_eq!(r["reason"], json!("bad_file"));
     }
 
@@ -673,9 +726,9 @@ mod tests {
         std::fs::create_dir(d.path().join("src")).unwrap();
         std::fs::write(d.path().join("Cargo.toml"), MANIFEST).unwrap();
         std::fs::write(d.path().join("src/lib.rs"), lib(&rewrite)).unwrap();
-        let r = control_detected_only(d.path(), "a + b", "a - b");
+        let r = control_direct(d.path(), "a + b", "a - b");
         assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("live_tree_changed")), Some(false)), "{r}");
-        assert_eq!((r["live_tree_unchanged"].clone(), r["isolation"].clone()), (json!(false), json!("detected_only")));
+        assert_eq!((r["live_tree_unchanged"].clone(), r["isolation"].clone()), (json!(false), json!("test_direct")));
     }
 
     /// A project whose one test overwrites the live repository's HEAD by its absolute path.
@@ -691,27 +744,41 @@ mod tests {
         (d, head)
     }
 
-    /// Without a sandbox a test's write into the live repository's HEAD is seen afterwards, though
-    /// `.git` is never copied, and the result says it was only detected.
+    /// A test run that does reach the live repository's HEAD is seen afterwards, though `.git` is
+    /// never copied: the fingerprint backs the sandbox up.
     #[test]
     fn a_write_into_the_live_git_repository_is_detected() {
         let (d, _) = writing_into_git();
-        let r = control_detected_only(d.path(), "a + b", "a - b");
+        let r = control_direct(d.path(), "a + b", "a - b");
         assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("live_tree_changed")), Some(false)), "{r}");
-        assert_eq!(r["isolation"], json!("detected_only"));
+        assert_eq!(r["isolation"], json!("test_direct"));
     }
 
-    /// With the host's own isolation, the write is either refused inside the copy (a sandbox, and
-    /// the live HEAD is as it was) or, on a host without one, reported as detected only.
+    /// With the host's own isolation the live repository is never written: a sandbox refuses the
+    /// write inside the copy, and without one nothing is run at all.
     #[test]
     fn the_hosts_isolation_keeps_the_live_repository_from_being_written() {
         let (d, head) = writing_into_git();
-        let r = control(d.path(), "a + b", "a - b", None);
-        let untouched = std::fs::read_to_string(&head).unwrap() == "ref: refs/heads/main\n";
-        match r["isolation"].as_str() {
-            Some("sandboxed") => assert!(untouched && r["live_tree_unchanged"] == json!(true), "{r}"),
-            _ => assert!(!untouched && verdict(&r) == (Some("could_not_run"), Some("live_tree_changed")), "{r}"),
-        }
+        let p = NegativeControlParams { file: "src/lib.rs".into(), find: "a + b".into(), replace: "a - b".into(), timeout_secs: None };
+        let r = negative_control(d.path(), &p, &CancelToken::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(&head).unwrap(), "ref: refs/heads/main\n", "{r}");
+        assert_eq!(r["live_tree_unchanged"], json!(true), "{r}");
+    }
+
+    /// Without a usable sandbox nothing runs against the project: the answer is could_not_run, and
+    /// not a single test, build or copy happened.
+    #[test]
+    fn without_a_sandbox_nothing_is_run() {
+        let (d, head) = writing_into_git();
+        let p = NegativeControlParams { file: "src/lib.rs".into(), find: "a + b".into(), replace: "a - b".into(), timeout_secs: None };
+        let r = negative_control_with(d.path(), &p, &CancelToken::default(), Isolation::Unavailable).unwrap();
+        assert_eq!(
+            (verdict(&r), r["covered"].as_bool(), r["isolation"].as_str()),
+            ((Some("could_not_run"), Some("no_sandbox")), Some(false), Some("none")),
+            "{r}"
+        );
+        assert!(r.get("baseline").is_none() && r.get("copied_entries").is_none(), "{r}");
+        assert_eq!(std::fs::read_to_string(&head).unwrap(), "ref: refs/heads/main\n");
     }
 
     /// The sandbox lays the live project and repository over the machine read-only, after the
@@ -733,10 +800,34 @@ mod tests {
         let stop = CancelToken::default();
         stop.cancel();
         let cancelled = |r: Result<String, Fail>| matches!(r, Err(Fail::Tool(e)) if e.code == ErrorCode::Cancelled);
-        assert!(cancelled(git_state(d.path(), &stop, &mut { MAX_BYTES })));
-        assert!(matches!(tree(d.path(), &stop, &mut { MAX_BYTES }), Err(Fail::Tool(e)) if e.code == ErrorCode::Cancelled));
-        let small = git_state(d.path(), &CancelToken::default(), &mut 3);
+        assert!(cancelled(git_state(d.path(), &stop, &mut Budget::new())));
+        assert!(matches!(tree(d.path(), &stop, &mut Budget::new()), Err(Fail::Tool(e)) if e.code == ErrorCode::Cancelled));
+        let small = git_state(d.path(), &CancelToken::default(), &mut Budget { bytes: 3, entries: MAX_ENTRIES });
         assert!(matches!(small, Err(Fail::Could("project_too_large", _))));
+    }
+
+    /// Folders and the repository's small files count against the same budget as the project's
+    /// files: a tree of empty ref folders, or a `.git` file or `commondir` bigger than the budget
+    /// or the small-file cap, is refused instead of being walked or read.
+    #[test]
+    fn the_repository_walk_counts_folders_and_bounds_every_file_it_reads() {
+        let too_large = |r: Result<String, Fail>| matches!(r, Err(Fail::Could("project_too_large", _)));
+        let go = CancelToken::default();
+        // Empty folders only, more than the entries left.
+        let (d, _) = writing_into_git();
+        for i in 0..20 {
+            std::fs::create_dir_all(d.path().join(format!(".git/refs/heads/f{i}"))).unwrap();
+        }
+        assert!(too_large(git_state(d.path(), &go, &mut Budget { bytes: MAX_BYTES, entries: 12 })));
+        assert!(git_state(d.path(), &go, &mut Budget::new()).is_ok());
+        // A `.git` file far bigger than a pointer to a repository.
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(worktree.path().join(".git"), format!("gitdir: elsewhere\n{}", "x".repeat(200 * 1024))).unwrap();
+        assert!(too_large(git_state(worktree.path(), &go, &mut Budget::new())));
+        // The same for `commondir`.
+        let (w, _) = writing_into_git();
+        std::fs::write(w.path().join(".git/commondir"), "y".repeat(200 * 1024)).unwrap();
+        assert!(too_large(git_state(w.path(), &go, &mut Budget::new())));
     }
 
     // These run `make` or make links, which Windows has neither of by default.
@@ -752,7 +843,7 @@ mod tests {
             std::fs::write(d.path().join("Makefile"), "all:\n\t@true\ntest:\n\t@grep -q 5 lib.txt\n").unwrap();
             std::fs::write(d.path().join("lib.txt"), "5\n").unwrap();
             let p = NegativeControlParams { file: "lib.txt".into(), find: "5".into(), replace: "6".into(), timeout_secs: None };
-            let r = negative_control(d.path(), &p, &CancelToken::default()).unwrap();
+            let r = negative_control_with(d.path(), &p, &CancelToken::default(), Isolation::Direct).unwrap();
             assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("tests_not_recognised")), Some(false)), "{r}");
         }
 
