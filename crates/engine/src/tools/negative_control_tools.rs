@@ -1,8 +1,7 @@
 //! A check that has never failed proves little. `build_check_negative_control` takes the
-//! project's own test command and shows it can fail: it copies the project (std::fs only, the live
-//! tree is fingerprinted before and after to prove it didn't change), runs the tests on the copy
-//! as a baseline that must pass, applies one declared text mutation to the copy, and runs the
-//! tests again. A rerun with a test seen failing means the tests caught the change;
+//! project's own test command and shows it can fail: it snapshots the project, prepares separate
+//! baseline and mutant copies, and fingerprints the live tree before and after. The baseline tests
+//! must pass before the changed copy is tested. A rerun with a test seen failing means the tests caught the change;
 //! a passing one that ran tests means they have no teeth for it. Anything else (no test runner, no tests, a mutation that did nothing or that
 //! no longer builds, a timeout) is "could not run", which is never counted as covered. Ids follow
 //! docs/tool-ids.md.
@@ -34,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "build_check_negative_control",
         title: "Prove the tests can fail",
-        summary: "Show the project's own tests can fail: copy the project, run its tests on the copy (they must pass), change one piece of text in one file of the copy, and run them again. Reports `caught` (the tests failed, so they guard that text), `not_caught` (they still passed: the check has no teeth for it) or `could_not_run` (with the reason: no tests, a failing baseline, a change that did nothing or broke the build, a timeout…), which is never coverage. The project itself is never touched, and the result says whether it was verified unchanged.",
+        summary: "Show the project's own tests can fail: copy the project, run its tests on the copy (they must pass), change one piece of text in one file of the copy, and run them again. Reports `caught` (the tests failed, so they guard that text), `not_caught` (they still passed: the check has no teeth for it) or `could_not_run` (with the reason: no tests, a failing baseline, a change that did nothing or broke the build, a timeout…), which is never coverage. Only Rust test output currently provides the required test count; unsupported toolchains, including Node.js scripts, return `could_not_run` rather than a test verdict. The project itself is never touched, and the result says whether it was verified unchanged.",
         beginner: "Checks that the project's tests really notice a deliberate break.",
         toolset: Toolset::Build,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
@@ -190,11 +189,10 @@ fn no_sandbox() -> Fail {
     )
 }
 
-/// bubblewrap's arguments up to the program: the machine as it is, with each of `read_only` laid
-/// over it read-only, so the tests can't write into the live project even by its absolute path.
+/// Mount the host read-only, including every protected project and repository path.
 fn sandbox_args(read_only: &[PathBuf]) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["--bind", "/", "/", "--die-with-parent"].iter().map(OsString::from).collect();
-    for path in read_only.iter().filter(|p| p.exists()) {
+    let mut args: Vec<OsString> = ["--ro-bind", "/", "/", "--die-with-parent"].iter().map(OsString::from).collect();
+    for path in read_only {
         args.extend(["--ro-bind".into(), path.into(), path.into()]);
     }
     args
@@ -205,9 +203,13 @@ fn negative_control_with(app: &Path, p: &NegativeControlParams, cancel: &CancelT
     let mut copy_dir = None;
     let mut report = json!({"file": p.file, "isolation": isolation.name()});
     let mut budget = Budget::new();
-    let (result, before) = match tree(app, cancel, &mut budget) {
-        Ok((entries, fingerprint)) => (run_control(app, &entries, p, cancel, &isolation, &mut copy_dir, &mut report), Some(fingerprint)),
-        Err(fail) => (Err(fail), None),
+    let (result, before) = if matches!(isolation, Isolation::Unavailable) {
+        (Err(no_sandbox()), None)
+    } else {
+        match tree(app, cancel, &mut budget) {
+            Ok((entries, fingerprint)) => (run_control(app, &entries, p, cancel, &isolation, &mut copy_dir, &mut report), Some(fingerprint)),
+            Err(fail) => (Err(fail), None),
+        }
     };
     if let Some(dir) = &copy_dir {
         // Best effort: a folder left in the temp area is harmless, and the verdict stands.
@@ -262,11 +264,18 @@ fn run_control(
     let limit = Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200));
     let root = fresh_temp_dir("craft-anything-control").map_err(|e| could("copy_failed", e.message))?;
     *copy_dir = Some(root.clone());
-    let copy = root.join("project");
-    copy_tree(&copy, entries, cancel)?;
+    let snapshot = root.join("snapshot");
+    copy_tree(&snapshot, entries, cancel)?;
+    let (snapshot_entries, _) = tree(&snapshot, cancel, &mut Budget::new())?;
+    let baseline_copy = root.join("baseline");
+    let copy = root.join("mutant");
+    copy_tree(&baseline_copy, &snapshot_entries, cancel)?;
+    copy_tree(&copy, &snapshot_entries, cancel)?;
     report["copied_entries"] = json!(entries.len());
+    let occurrences = mutate(&copy, p)?;
+    report["occurrences"] = json!(occurrences);
 
-    let baseline = run_step(&copy, tool, &tool.test, limit, cancel, isolation)?;
+    let baseline = run_step(&baseline_copy, tool, &tool.test, limit, cancel, isolation)?;
     report["baseline"] = json!({"exit_code": baseline.code, "passed": baseline.passed});
     if !baseline.passed {
         return Err(match says_no_tests(tool, &baseline.text) {
@@ -278,8 +287,6 @@ fn run_control(
         return Err(ran_nothing(tool, "The tests passed but ran no test we can see."));
     }
 
-    let occurrences = mutate(&copy, p)?;
-    report["occurrences"] = json!(occurrences);
     // A change that no longer builds fails every test run, so it says nothing about the tests.
     if !tool.build.is_empty() {
         let built = run_step(&copy, tool, &tool.build, limit, cancel, isolation)?;
@@ -339,6 +346,7 @@ fn run_step(copy: &Path, tool: &Toolchain, command: &[String], limit: Duration, 
     let (program, args): (PathBuf, Vec<OsString>) = match isolation {
         Isolation::Sandboxed { bwrap, read_only } => {
             let mut wrapped = sandbox_args(read_only);
+            wrapped.extend(["--bind".into(), copy.into(), copy.into()]);
             wrapped.push("--".into());
             wrapped.push(program.into_os_string());
             wrapped.extend(args.iter().map(OsString::from));
@@ -432,6 +440,7 @@ fn tree(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<(Vec<E
             stopped(cancel)?;
             let item = item.map_err(|e| unreadable(&abs, e))?;
             let name = item.file_name();
+            budget.entry()?;
             if name == ".git" {
                 continue;
             }
@@ -459,7 +468,6 @@ fn tree(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<(Vec<E
             if !is_dir && !meta.is_file() {
                 continue;
             }
-            budget.entry()?;
             if is_dir {
                 stack.push(rel.clone());
             } else {
@@ -496,15 +504,26 @@ fn hash_file(path: &Path, len: u64) -> std::io::Result<String> {
 /// The git repository directories of the project: the one `.git` is (or names, for a worktree's
 /// `.git` file) and its common one, with the text of a `.git` file. None without a `.git`.
 fn git_dirs(root: &Path, budget: &mut Budget) -> Result<(Vec<PathBuf>, Option<String>), Fail> {
-    let dot = root.join(".git");
-    let Ok(meta) = std::fs::metadata(&dot) else { return Ok((Vec::new(), None)) };
+    let mut found = None;
+    for parent in root.ancestors() {
+        let dot = parent.join(".git");
+        match std::fs::metadata(&dot) {
+            Ok(meta) => {
+                found = Some((parent, dot, meta));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(could("project_unreadable", format!("{}: {e}", dot.display()))),
+        }
+    }
+    let Some((owner, dot, meta)) = found else { return Ok((Vec::new(), None)) };
     let (mut dirs, mut file_text) = (Vec::new(), None);
     if meta.is_dir() {
         dirs.push(dot);
     } else {
         let text = read_git_text(&dot, budget)?.ok_or_else(|| could("project_unreadable", format!("{} can't be read.", dot.display())))?;
         if let Some(named) = text.trim().strip_prefix("gitdir:") {
-            dirs.push(root.join(named.trim()));
+            dirs.push(owner.join(named.trim()));
         }
         file_text = Some(text);
     }
@@ -589,7 +608,14 @@ fn copy_tree(to: &Path, entries: &[Entry], cancel: &CancelToken) -> Result<(), F
         if e.is_dir {
             std::fs::create_dir_all(&target).map_err(|x| fail(&target, x))?;
         } else {
-            std::fs::copy(&e.source, &target).map_err(|x| fail(&target, x))?;
+            use std::io::Read as _;
+            let mut source = std::fs::File::open(&e.source).map_err(|x| fail(&e.source, x))?;
+            let mut output = std::fs::File::create(&target).map_err(|x| fail(&target, x))?;
+            let copied = std::io::copy(&mut (&mut source).take(e.len), &mut output).map_err(|x| fail(&target, x))?;
+            let mut extra = [0u8; 1];
+            if copied != e.len || source.read(&mut extra).map_err(|x| fail(&e.source, x))? != 0 {
+                return Err(could("project_changed", format!("{} changed while copying.", e.rel.display())));
+            }
         }
     }
     Ok(())
@@ -631,6 +657,60 @@ mod tests {
 
     fn verdict(r: &Value) -> (Option<&str>, Option<&str>) {
         (r["verdict"].as_str(), r["reason"].as_str())
+    }
+
+    #[test]
+    fn sandbox_keeps_the_host_read_only() {
+        let args: Vec<String> = sandbox_args(&[]).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]), "{args:?}");
+    }
+
+    #[test]
+    fn baseline_cannot_change_the_mutant_snapshot() {
+        let d = project(&lib("        assert_eq!(std::fs::read_to_string(\"marker.txt\").unwrap(), \"good\");\n        std::fs::write(\"marker.txt\", \"poison\").unwrap();\n"));
+        std::fs::write(d.path().join("marker.txt"), "good").unwrap();
+        let p = NegativeControlParams { file: "marker.txt".into(), find: "good".into(), replace: "bad".into(), timeout_secs: None };
+        let result = negative_control_with(d.path(), &p, &CancelToken::default(), Isolation::Direct).unwrap();
+        assert_eq!(verdict(&result), (Some("caught"), None), "{result}");
+    }
+
+    #[test]
+    fn unavailable_sandbox_does_not_scan_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = NegativeControlParams { file: "x".into(), find: "a".into(), replace: "b".into(), timeout_secs: None };
+        let result = negative_control_with(&dir.path().join("missing"), &p, &CancelToken::default(), Isolation::Unavailable).unwrap();
+        assert_eq!(result["reason"], json!("no_sandbox"));
+        assert_eq!(result["live_tree_unchanged"], Value::Null);
+    }
+
+    #[test]
+    fn git_lookup_errors_are_not_treated_as_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(matches!(git_dirs(&file, &mut Budget::new()), Err(Fail::Could("project_unreadable", _))));
+    }
+
+    #[test]
+    fn nested_project_detects_its_parent_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let nested = dir.path().join("app");
+        std::fs::create_dir(&nested).unwrap();
+        let Ok((dirs, _)) = git_dirs(&nested, &mut Budget::new()) else { panic!("git lookup failed") };
+        assert!(dirs.contains(&dir.path().join(".git")));
+    }
+
+    #[test]
+    fn growing_file_cannot_exceed_the_snapshot_copy_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "a").unwrap();
+        let Ok((entries, _)) = tree(dir.path(), &CancelToken::default(), &mut Budget::new()) else { panic!("snapshot failed") };
+        std::fs::write(&file, "abc").unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        assert!(copy_tree(copy.path(), &entries, &CancelToken::default()).is_err());
+        assert!(std::fs::metadata(copy.path().join("file")).map_or(true, |m| m.len() <= 1));
     }
 
     /// Breaking the guarded function is caught, and neither the project nor the test's own
@@ -777,7 +857,11 @@ mod tests {
         let p = NegativeControlParams { file: "src/lib.rs".into(), find: "a + b".into(), replace: "a - b".into(), timeout_secs: None };
         let r = negative_control(d.path(), &p, &CancelToken::default()).unwrap();
         assert_eq!(std::fs::read_to_string(&head).unwrap(), "ref: refs/heads/main\n", "{r}");
-        assert_eq!(r["live_tree_unchanged"], json!(true), "{r}");
+        if r["reason"] == "no_sandbox" {
+            assert_eq!(r["live_tree_unchanged"], Value::Null, "{r}");
+        } else {
+            assert_eq!(r["live_tree_unchanged"], json!(true), "{r}");
+        }
     }
 
     /// Without a usable sandbox nothing runs against the project: the answer is could_not_run, and
@@ -796,15 +880,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&head).unwrap(), "ref: refs/heads/main\n");
     }
 
-    /// The sandbox lays the live project and repository over the machine read-only, after the
-    /// bind that would otherwise make them writable.
+    /// The sandbox mounts the host and live project read-only.
     #[test]
-    fn the_sandbox_mounts_the_live_project_read_only_over_a_writable_machine() {
+    fn the_sandbox_mounts_the_live_project_read_only() {
         let live = std::env::temp_dir();
         let args: Vec<String> = sandbox_args(std::slice::from_ref(&live)).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         let at = |needle: &[&str]| args.windows(needle.len()).position(|w| w == needle);
         let l = live.to_string_lossy().into_owned();
-        assert!(matches!((at(&["--bind", "/", "/"]), at(&["--ro-bind", &l, &l])), (Some(a), Some(b)) if a < b), "{args:?}");
+        assert!(matches!((at(&["--ro-bind", "/", "/"]), at(&["--ro-bind", &l, &l])), (Some(a), Some(b)) if a < b), "{args:?}");
     }
 
     /// A stop request ends the project walk and the git walk, and a git repository bigger than the
@@ -866,6 +949,15 @@ mod tests {
     #[cfg(unix)]
     mod unix_only {
         use super::*;
+
+        #[test]
+        fn special_entries_count_toward_the_walk_budget() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+            let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+            let result = tree(dir.path(), &CancelToken::default(), &mut Budget { bytes: MAX_BYTES, entries: 5 });
+            assert!(matches!(result, Err(Fail::Could("project_too_large", _))));
+        }
 
         /// A failing exit with no test shown failing (here a toolchain whose output we can't read) is
         /// never a catch.
