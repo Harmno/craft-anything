@@ -202,6 +202,12 @@ fn sandbox_args(read_only: &[PathBuf]) -> Vec<OsString> {
 
 /// The whole control on the project in `app`. `cancel` stops a running program.
 fn negative_control_with(app: &Path, p: &NegativeControlParams, cancel: &CancelToken, isolation: Isolation) -> Result<Value, ToolError> {
+    negative_control_in(app, p, cancel, isolation, &std::env::temp_dir())
+}
+
+/// As [`negative_control_with`], with the folder the temporary copies are made in (the host's
+/// temporary folder, unless a test says otherwise).
+fn negative_control_in(app: &Path, p: &NegativeControlParams, cancel: &CancelToken, isolation: Isolation, scratch: &Path) -> Result<Value, ToolError> {
     let mut copy_dir = None;
     let mut report = json!({"file": p.file, "isolation": isolation.name()});
     let mut budget = Budget::new();
@@ -209,7 +215,7 @@ fn negative_control_with(app: &Path, p: &NegativeControlParams, cancel: &CancelT
         (Err(no_sandbox()), None)
     } else {
         match tree(app, cancel, &mut budget) {
-            Ok((entries, fingerprint)) => (run_control(app, &entries, p, cancel, &isolation, &mut copy_dir, &mut report), Some(fingerprint)),
+            Ok((entries, fingerprint)) => (run_control(app, &entries, p, cancel, (&isolation, scratch), &mut copy_dir, &mut report), Some(fingerprint)),
             Err(fail) => (Err(fail), None),
         }
     };
@@ -261,7 +267,7 @@ fn run_control(
     entries: &[Entry],
     p: &NegativeControlParams,
     cancel: &CancelToken,
-    isolation: &Isolation,
+    (isolation, scratch): (&Isolation, &Path),
     copy_dir: &mut Option<PathBuf>,
     report: &mut Value,
 ) -> Result<&'static str, Fail> {
@@ -284,7 +290,7 @@ fn run_control(
         return Err(could("mutation_no_effect", "The change must replace some text with different text."));
     }
     let limit = Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200));
-    scratch_outside_project(&std::env::temp_dir(), app)?;
+    scratch_outside_project(scratch, app)?;
     let root = fresh_temp_dir("craft-anything-control").map_err(|e| could("copy_failed", e.message))?;
     *copy_dir = Some(root.clone());
     let snapshot = root.join("snapshot");
@@ -1050,6 +1056,20 @@ mod tests {
         }
         let elsewhere = tempfile::tempdir().unwrap();
         assert!(scratch_outside_project(elsewhere.path(), d.path()).is_ok());
+    }
+
+    /// The control itself refuses before any copy, build or test when its scratch folder is inside the project.
+    #[test]
+    fn the_control_refuses_a_scratch_folder_inside_the_project() {
+        let d = project(&lib(""));
+        let p = NegativeControlParams { file: "src/lib.rs".into(), find: "a + b".into(), replace: "a - b".into(), timeout_secs: None };
+        let inside = d.path().join("tmp");
+        let r = negative_control_in(d.path(), &p, &CancelToken::default(), Isolation::Direct, &inside).unwrap();
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("scratch_inside_project")), Some(false)), "{r}");
+        assert!(r.get("baseline").is_none() && r.get("copied_entries").is_none(), "nothing was copied or run: {r}");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let ok = negative_control_in(d.path(), &p, &CancelToken::default(), Isolation::Direct, elsewhere.path()).unwrap();
+        assert_eq!(verdict(&ok), (Some("caught"), None), "{ok}");
     }
 
     /// Text that overlaps itself is more than one occurrence, though only one disjoint match fits.
