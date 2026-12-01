@@ -29,6 +29,14 @@ pub struct Toolchain {
     /// A counted line that contains one of these ran nothing (`[no tests to run]`).
     #[serde(default)]
     pub count_skip: Vec<String>,
+    /// A line of a test run's output that starts with one of these shows a test failing (`test
+    /// result: FAILED`). None given: a failing exit is never read as a failing test.
+    #[serde(default)]
+    pub fail_lines: Vec<String>,
+    /// Text that says a test run never got to run its tests (the code or the harness didn't
+    /// build), so a failing exit says nothing about them.
+    #[serde(default)]
+    pub broken_text: Vec<String>,
     /// The package.json script that is its tests. Whether there are any is then read from that
     /// file, as what a script prints can be about one it runs, and `no_tests` are whole scripts
     /// that are only placeholders.
@@ -164,6 +172,16 @@ impl Toolchain {
             }
         }
         Some(total)
+    }
+
+    /// Whether `output` shows a test failing, by this toolchain's `fail_lines`.
+    pub fn shows_failing_test(&self, output: &str) -> bool {
+        output.lines().map(str::trim_start).any(|l| self.fail_lines.iter().any(|p| l.starts_with(p.as_str())))
+    }
+
+    /// Whether `output` says the tests didn't build or the harness didn't start.
+    pub fn shows_broken_tests(&self, output: &str) -> bool {
+        self.broken_text.iter().any(|b| output.contains(b.as_str()))
     }
 
     /// Whether one of the files that name it is in `dir`.

@@ -2,8 +2,8 @@
 //! project's own test command and shows it can fail: it copies the project (std::fs only, the live
 //! tree is fingerprinted before and after to prove it didn't change), runs the tests on the copy
 //! as a baseline that must pass, applies one declared text mutation to the copy, and runs the
-//! tests again. A failing rerun means the tests caught the change; a passing one means they have
-//! no teeth for it. Anything else (no test runner, no tests, a mutation that did nothing or that
+//! tests again. A rerun with a test seen failing means the tests caught the change;
+//! a passing one that ran tests means they have no teeth for it. Anything else (no test runner, no tests, a mutation that did nothing or that
 //! no longer builds, a timeout) is "could not run", which is never counted as covered. Ids follow
 //! docs/tool-ids.md.
 
@@ -77,6 +77,8 @@ fn could(reason: &'static str, why: impl Into<String>) -> Fail {
 struct Step {
     code: Option<i32>,
     passed: bool,
+    /// The end of its output, where a summary is.
+    text: String,
     tail: String,
 }
 
@@ -148,19 +150,19 @@ fn run_control(
     let root = fresh_temp_dir("craft-anything-control").map_err(|e| could("copy_failed", e.message))?;
     *copy_dir = Some(root.clone());
     let copy = root.join("project");
-    copy_tree(app, &copy, entries)?;
+    copy_tree(&copy, entries)?;
     report["copied_entries"] = json!(entries.len());
 
     let baseline = run_step(&copy, tool, &tool.test, limit, cancel)?;
     report["baseline"] = json!({"exit_code": baseline.code, "passed": baseline.passed});
     if !baseline.passed {
-        return Err(match says_no_tests(tool, &baseline.tail) {
+        return Err(match says_no_tests(tool, &baseline.text) {
             true => could("no_tests", "The tests ran nothing."),
             false => could("baseline_failed", format!("The tests fail before any change, so a failure afterwards proves nothing:\n{}", baseline.tail)),
         });
     }
-    if ran_zero_tests(&baseline.tail) {
-        return Err(could("no_tests", "The tests passed but ran no test."));
+    if tool.tests_executed(&baseline.text).unwrap_or(0) == 0 {
+        return Err(ran_nothing(tool, "The tests passed but ran no test we can see."));
     }
 
     let occurrences = mutate(&copy, p)?;
@@ -173,12 +175,31 @@ fn run_control(
         }
     }
     let mutated = run_step(&copy, tool, &tool.test, limit, cancel)?;
-    report["mutated"] = json!({"exit_code": mutated.code, "passed": mutated.passed, "output_tail": mutated.tail});
+    let executed = tool.tests_executed(&mutated.text);
+    report["mutated"] = json!({"exit_code": mutated.code, "passed": mutated.passed, "tests_executed": executed, "output_tail": mutated.tail});
+    // Nothing ran is checked first: a run with no test can't have shown the tests don't notice.
     if mutated.passed {
-        return Ok("not_caught");
+        return match executed.unwrap_or(0) {
+            0 => Err(ran_nothing(tool, "The tests passed after the change but ran no test we can see.")),
+            _ => Ok("not_caught"),
+        };
     }
-    if says_no_tests(tool, &mutated.tail) {
+    if says_no_tests(tool, &mutated.text) {
         return Err(could("no_tests", "The tests ran nothing after the change."));
+    }
+    // Only a test seen failing is a catch: a failing exit alone may be the harness, the build or
+    // the machine.
+    if tool.shows_broken_tests(&mutated.text) {
+        return Err(could(
+            "mutation_breaks_build",
+            format!("The tests didn't build or start after the change, so they failed without checking anything:\n{}", mutated.tail),
+        ));
+    }
+    if !tool.shows_failing_test(&mutated.text) {
+        return Err(could(
+            "failure_unexplained",
+            format!("The run failed but shows no failing test, so it isn't evidence the tests notice the change:\n{}", mutated.tail),
+        ));
     }
     Ok("caught")
 }
@@ -188,11 +209,13 @@ fn says_no_tests(tool: &Toolchain, text: &str) -> bool {
     tool.test_script.is_none() && tool.no_tests.iter().any(|n| text.contains(n.as_str()))
 }
 
-/// Whether a run that passed ran no test: Rust's `running 0 tests` everywhere, or a Go package
-/// listing with no test files.
-fn ran_zero_tests(text: &str) -> bool {
-    let counts: Vec<u64> = text.lines().filter_map(|l| l.trim().strip_prefix("running ")?.split_whitespace().next()?.parse().ok()).collect();
-    (!counts.is_empty() && counts.iter().all(|c| *c == 0)) || (text.contains("[no test files]") && !text.lines().any(|l| l.starts_with("ok ")))
+/// A run that shows no executed test: no tests, or a toolchain whose output we can't count yet.
+fn ran_nothing(tool: &Toolchain, why: &str) -> Fail {
+    if tool.tests_executed("").is_none() {
+        could("tests_not_recognised", format!("{} prints no test count Craft Anything can read yet, so a pass or a failure proves nothing.", tool.name))
+    } else {
+        could("no_tests", why)
+    }
 }
 
 /// Run one command of the toolchain in the copy. A missing runner (126/127 or an unavailable
@@ -221,7 +244,7 @@ fn run_step(copy: &Path, tool: &Toolchain, command: &[String], limit: Duration, 
         return Err(could("runner_missing", format!("`{}` could not be started (exit {}).", command.join(" "), out.code.unwrap_or_default())));
     }
     let text = format!("{}{}", out.stdout_end_text(), out.stderr_end_text());
-    Ok(Step { code: out.code, passed: out.success, tail: tail(&text) })
+    Ok(Step { code: out.code, passed: out.success, tail: tail(&text), text })
 }
 
 fn tail(s: &str) -> String {
@@ -253,87 +276,165 @@ fn mutate(copy: &Path, p: &NegativeControlParams) -> Result<usize, Fail> {
     Ok(n)
 }
 
-/// One file, folder or link of the project, read without following links.
+/// One file or folder of the project, read without following links.
 struct Entry {
     rel: PathBuf,
-    kind: Kind,
+    is_dir: bool,
     len: u64,
-    modified: u128,
+    /// Hash of a file's bytes.
+    hash: String,
+    /// Where a file is read from: itself, or the file inside the project that a link names.
+    source: PathBuf,
+    /// What a link says, when this file is one.
+    link: Option<PathBuf>,
 }
 
-enum Kind {
-    Dir,
-    File,
-    Link(PathBuf),
-}
-
-/// Every entry of the project except `.git`, parents before children, with a fingerprint of
-/// what it holds: each path, kind, size, modification time and link target. Files aren't read, so
-/// a fingerprint is cheap, and an edit that keeps size and time is the one thing it can't see.
+/// Every entry of the project except `.git`, parents before children, and a fingerprint of the
+/// project: each path, size, link and the hash of each file's bytes, and the repository's own
+/// state (see [`git_state`]) so a write into the live repository is seen too.
+///
+/// A link inside the project that names a file inside it is read as that file, so the copy has no
+/// links. One that leads outside the project (or into `.git`), or to anything but a file, is
+/// refused: a test run in the copy could write through it into the live tree.
 fn tree(root: &Path) -> Result<(Vec<Entry>, String), Fail> {
+    let unreadable = |what: &Path, e: std::io::Error| could("project_unreadable", format!("{}: {e}", what.display()));
+    let canonical = std::fs::canonicalize(root).map_err(|e| unreadable(root, e))?;
     let mut entries = Vec::new();
     let mut bytes = 0u64;
     let mut stack = vec![PathBuf::new()];
     while let Some(dir) = stack.pop() {
         let abs = root.join(&dir);
-        let read = std::fs::read_dir(&abs).map_err(|e| could("project_unreadable", format!("{}: {e}", abs.display())))?;
-        for item in read {
-            let item = item.map_err(|e| could("project_unreadable", format!("{}: {e}", abs.display())))?;
+        for item in std::fs::read_dir(&abs).map_err(|e| unreadable(&abs, e))? {
+            let item = item.map_err(|e| unreadable(&abs, e))?;
             let name = item.file_name();
             if name == ".git" {
                 continue;
             }
-            let rel = dir.join(&name);
-            let meta = std::fs::symlink_metadata(item.path()).map_err(|e| could("project_unreadable", format!("{}: {e}", rel.display())))?;
-            let kind = if meta.is_dir() {
-                Kind::Dir
-            } else if meta.is_file() {
-                Kind::File
-            } else if meta.is_symlink() {
-                Kind::Link(std::fs::read_link(item.path()).map_err(|e| could("project_unreadable", format!("{}: {e}", rel.display())))?)
-            } else {
-                continue;
-            };
-            if matches!(kind, Kind::Dir) {
-                stack.push(rel.clone());
+            let (rel, path) = (dir.join(&name), item.path());
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| unreadable(&rel, e))?;
+            let (mut source, mut link, mut meta) = (path.clone(), None, meta);
+            if meta.is_symlink() {
+                let target =
+                    std::fs::canonicalize(&path).map_err(|e| could("symlink_unresolved", format!("{} is a link that leads nowhere: {e}", rel.display())))?;
+                let inside = target.strip_prefix(&canonical).is_ok_and(|r| !r.components().any(|c| c.as_os_str() == ".git"));
+                if !inside {
+                    return Err(could(
+                        "symlink_outside_project",
+                        format!("{} is a link that leads outside the project, so a test run could write through it into the live tree.", rel.display()),
+                    ));
+                }
+                meta = std::fs::metadata(&target).map_err(|e| unreadable(&rel, e))?;
+                if !meta.is_file() {
+                    return Err(could("symlink_unsupported", format!("{} is a link to something other than a file.", rel.display())));
+                }
+                link = Some(std::fs::read_link(&path).map_err(|e| unreadable(&rel, e))?);
+                source = target;
             }
-            bytes = bytes.saturating_add(if matches!(kind, Kind::File) { meta.len() } else { 0 });
+            let is_dir = meta.is_dir();
+            if !is_dir && !meta.is_file() {
+                continue;
+            }
+            if is_dir {
+                stack.push(rel.clone());
+            } else {
+                bytes = bytes.saturating_add(meta.len());
+            }
             if entries.len() >= MAX_ENTRIES || bytes > MAX_BYTES {
                 return Err(could("project_too_large", format!("The project has more than {MAX_ENTRIES} files or {} MiB to copy.", MAX_BYTES >> 20)));
             }
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-            entries.push(Entry { rel, kind, len: meta.len(), modified });
+            let hash = if is_dir { String::new() } else { hash_file(&source, meta.len()).map_err(|e| unreadable(&rel, e))? };
+            entries.push(Entry { rel, is_dir, len: meta.len(), hash, source, link });
         }
     }
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
     let mut lines = String::new();
     for e in &entries {
-        let kind = match &e.kind {
-            Kind::Dir => "d".to_string(),
-            Kind::File => "f".to_string(),
-            Kind::Link(to) => format!("l:{}", to.display()),
-        };
-        lines.push_str(&format!("{}\0{kind}\0{}\0{}\n", e.rel.display(), e.len, e.modified));
+        let link = e.link.as_ref().map(|l| l.display().to_string()).unwrap_or_default();
+        lines.push_str(&format!("{}\0{}\0{}\0{}\0{link}\n", e.rel.display(), u8::from(e.is_dir), e.len, e.hash));
     }
+    lines.push_str(&git_state(root)?);
     Ok((entries, sha256_hex(lines.as_bytes())))
 }
 
-/// Copy the listed entries of `from` into the new folder `to`.
-fn copy_tree(from: &Path, to: &Path, entries: &[Entry]) -> Result<(), Fail> {
+/// The hash of up to `len` bytes of a file.
+fn hash_file(path: &Path, len: u64) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?.take(len);
+    let (mut hasher, mut buf) = (Sha256::new(), [0u8; 64 * 1024]);
+    loop {
+        let n = file.read(&mut buf)?;
+        let Some(read) = buf.get(..n).filter(|r| !r.is_empty()) else { break };
+        hasher.update(read);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// What matters of the project's git repository, as text: the hash of HEAD, the index, packed
+/// refs and config, and of every file under `refs/`, in the repository `.git` is (or names, for a
+/// worktree's `.git` file) and in its common one. `.git` itself is never copied.
+fn git_state(root: &Path) -> Result<String, Fail> {
+    let unreadable = |what: &Path, e: std::io::Error| could("project_unreadable", format!("{}: {e}", what.display()));
+    let dot = root.join(".git");
+    let Ok(meta) = std::fs::metadata(&dot) else { return Ok("git: none\n".into()) };
+    let mut out = String::from("git\n");
+    let mut dirs = Vec::new();
+    if meta.is_dir() {
+        dirs.push(dot);
+    } else {
+        let text = std::fs::read_to_string(&dot).map_err(|e| unreadable(&dot, e))?;
+        out.push_str(&format!(".git file: {}\n", sha256_hex(text.as_bytes())));
+        if let Some(named) = text.trim().strip_prefix("gitdir:") {
+            dirs.push(root.join(named.trim()));
+        }
+    }
+    if let Some(dir) = dirs.first().cloned()
+        && let Ok(common) = std::fs::read_to_string(dir.join("commondir"))
+    {
+        dirs.push(dir.join(common.trim()));
+    }
+    let mut seen = 0usize;
+    for dir in &dirs {
+        let mut files: Vec<PathBuf> = ["HEAD", "index", "packed-refs", "config"].iter().map(|n| dir.join(n)).collect();
+        let mut stack = vec![dir.join("refs")];
+        while let Some(folder) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&folder) else { continue };
+            for item in read {
+                let item = item.map_err(|e| unreadable(&folder, e))?;
+                match item.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(item.path()),
+                    Ok(_) => files.push(item.path()),
+                    Err(e) => return Err(unreadable(&item.path(), e)),
+                }
+            }
+        }
+        files.sort();
+        seen += files.len();
+        if seen > MAX_ENTRIES {
+            return Err(could("project_too_large", "The project's git repository has too many refs to fingerprint."));
+        }
+        for file in files {
+            let state = match std::fs::metadata(&file) {
+                Ok(m) if m.is_file() => hash_file(&file, m.len()).map_err(|e| unreadable(&file, e))?,
+                _ => "-".to_string(),
+            };
+            out.push_str(&format!("{}\0{state}\n", file.display()));
+        }
+    }
+    Ok(out)
+}
+
+/// Copy the listed entries of the project into the new folder `to`: plain folders and files, no
+/// links, so nothing in the copy leads back to the live tree.
+fn copy_tree(to: &Path, entries: &[Entry]) -> Result<(), Fail> {
     let fail = |what: &Path, e: std::io::Error| could("copy_failed", format!("{}: {e}", what.display()));
     std::fs::create_dir_all(to).map_err(|e| fail(to, e))?;
     for e in entries {
         let target = to.join(&e.rel);
-        match &e.kind {
-            Kind::Dir => std::fs::create_dir_all(&target).map_err(|x| fail(&target, x))?,
-            Kind::File => {
-                std::fs::copy(from.join(&e.rel), &target).map_err(|x| fail(&target, x))?;
-            }
-            #[cfg(unix)]
-            Kind::Link(dest) => std::os::unix::fs::symlink(dest, &target).map_err(|x| fail(&target, x))?,
-            // A link needs a privilege on Windows: it's left out of the copy.
-            #[cfg(not(unix))]
-            Kind::Link(_) => {}
+        if e.is_dir {
+            std::fs::create_dir_all(&target).map_err(|x| fail(&target, x))?;
+        } else {
+            std::fs::copy(&e.source, &target).map_err(|x| fail(&target, x))?;
         }
     }
     Ok(())
@@ -341,111 +442,201 @@ fn copy_tree(from: &Path, to: &Path, entries: &[Entry]) -> Result<(), Fail> {
 
 #[cfg(test)]
 mod tests {
-    // These run `make` and `sh`.
+    use super::*;
+
+    const MANIFEST: &str = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+    /// A Rust library whose one test guards `add`; the function carries a comment nothing reads.
+    /// `extra` goes at the end of the test body.
+    fn lib(extra: &str) -> String {
+        format!(
+            "// a note nothing reads\npub fn add(a: i32, b: i32) -> i32 {{ a + b }}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn adds() {{\n        assert_eq!(add(2, 3), 5);\n        std::fs::write(\"scratch.txt\", \"x\").unwrap();\n{extra}    }}\n}}\n"
+        )
+    }
+
+    fn project(lib_rs: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), MANIFEST).unwrap();
+        std::fs::write(d.path().join("src/lib.rs"), lib_rs).unwrap();
+        d
+    }
+
+    fn control(app: &Path, find: &str, replace: &str, secs: Option<u64>) -> Value {
+        let p = NegativeControlParams { file: "src/lib.rs".into(), find: find.into(), replace: replace.into(), timeout_secs: secs };
+        negative_control(app, &p, &CancelToken::default()).unwrap()
+    }
+
+    fn verdict(r: &Value) -> (Option<&str>, Option<&str>) {
+        (r["verdict"].as_str(), r["reason"].as_str())
+    }
+
+    /// Breaking the guarded function is caught, and neither the project nor the test's own
+    /// writes reach the live tree.
+    #[test]
+    fn breaking_a_guarded_function_is_caught_and_the_project_is_untouched() {
+        let d = project(&lib(""));
+        let r = control(d.path(), "a + b", "a - b", None);
+        assert_eq!((r["verdict"].as_str(), r["covered"].as_bool()), (Some("caught"), Some(true)), "{r}");
+        assert_eq!(r["live_tree_unchanged"], json!(true));
+        assert!(std::fs::read_to_string(d.path().join("src/lib.rs")).unwrap().contains("a + b"));
+        assert!(!d.path().join("scratch.txt").exists() && !d.path().join("target").exists(), "everything ran in the copy");
+    }
+
+    /// Changing text nothing depends on leaves the tests passing: no teeth, not covered.
+    #[test]
+    fn changing_dead_text_is_not_caught() {
+        let d = project(&lib(""));
+        let r = control(d.path(), "a note nothing reads", "another note", None);
+        assert_eq!((r["verdict"].as_str(), r["covered"].as_bool()), (Some("not_caught"), Some(false)), "{r}");
+    }
+
+    /// A mutation that changed nothing, or aimed outside the project, isn't a verdict.
+    #[test]
+    fn a_mutation_that_changes_nothing_could_not_run() {
+        let d = project(&lib(""));
+        let reason = |find: &str, replace: &str| control(d.path(), find, replace, None)["reason"].clone();
+        assert_eq!(reason("text that is not there", "x"), json!("mutation_no_effect"));
+        assert_eq!(reason("add", "add"), json!("mutation_no_effect"));
+        assert_eq!(reason("a", "b"), json!("mutation_no_effect"), "text that appears more than once");
+        let outside = NegativeControlParams { file: "../lib.rs".into(), find: "add".into(), replace: "sum".into(), timeout_secs: None };
+        let r = negative_control(d.path(), &outside, &CancelToken::default()).unwrap();
+        assert_eq!(r["reason"], json!("bad_file"));
+    }
+
+    /// Tests already failing prove nothing when they fail again, so no verdict is given.
+    #[test]
+    fn a_failing_baseline_could_not_run() {
+        let d = project(&lib("        panic!(\"broken already\");\n"));
+        let r = control(d.path(), "a + b", "a - b", None);
+        assert_eq!(verdict(&r), (Some("could_not_run"), Some("baseline_failed")), "{r}");
+        assert!(r.get("mutated").is_none(), "the mutated run never happened: {r}");
+    }
+
+    /// A project whose tests run nothing is never reported as covered.
+    #[test]
+    fn a_project_with_no_tests_could_not_run() {
+        let d = project("pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+        let r = control(d.path(), "a + b", "a - b", None);
+        assert_eq!((r["covered"].as_bool(), r["reason"].as_str()), (Some(false), Some("no_tests")), "{r}");
+    }
+
+    /// A mutant that doesn't build fails the tests for the wrong reason, so it isn't a catch.
+    #[test]
+    fn a_mutation_that_breaks_the_build_is_not_a_catch() {
+        let d = project(&lib(""));
+        let r = control(d.path(), "{ a + b }", "{ a + b", None);
+        assert_eq!(verdict(&r), (Some("could_not_run"), Some("mutation_breaks_build")), "{r}");
+    }
+
+    /// The code builds but the tests don't compile: the run fails without any test failing, so
+    /// it isn't a catch either.
+    #[test]
+    fn a_mutation_that_breaks_only_the_tests_build_is_not_a_catch() {
+        let d = project(&lib(""));
+        let r = control(d.path(), "assert_eq!(add(2, 3), 5);", "assert_eq!(add(2, 3), five);", None);
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("mutation_breaks_build")), Some(false)), "{r}");
+    }
+
+    /// A test process that dies without any test failing (a crash, an exit) is a failing exit
+    /// and nothing more, so it isn't a catch.
+    #[test]
+    fn a_crashing_test_process_is_not_a_catch() {
+        let d = project(&lib(""));
+        let r = control(d.path(), "assert_eq!(add(2, 3), 5);", "std::process::exit(3);", None);
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("failure_unexplained")), Some(false)), "{r}");
+    }
+
+    /// A mutation that removes the only test leaves a passing run of nothing: that is not
+    /// evidence the tests don't notice.
+    #[test]
+    fn a_pass_that_ran_no_test_is_not_a_miss() {
+        let d = project(&lib(""));
+        let r = control(d.path(), "#[test]", "#[allow(dead_code)]", None);
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("no_tests")), Some(false)), "{r}");
+    }
+
+    /// A run past its limit is stopped and reported, not waited out.
+    #[test]
+    fn a_run_past_its_limit_could_not_run() {
+        let d = project(&lib("        std::thread::sleep(std::time::Duration::from_secs(120));\n"));
+        let r = control(d.path(), "a + b", "a - b", Some(1));
+        assert_eq!(verdict(&r), (Some("could_not_run"), Some("timed_out")), "{r}");
+    }
+
+    /// A test that rewrites a live file with the same size and time is seen by its content, and
+    /// the verdict is withdrawn.
+    #[test]
+    fn a_live_file_rewritten_with_the_same_size_and_time_is_detected() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("data.txt");
+        std::fs::write(&live, "AAAA").unwrap();
+        let before = std::fs::metadata(&live).unwrap().modified().unwrap();
+        let rewrite = format!(
+            "        let f = std::fs::OpenOptions::new().write(true).open({live:?}).unwrap();\n        std::io::Write::write_all(&mut &f, b\"BBBB\").unwrap();\n        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_nanos({}u64)).unwrap();\n",
+            before.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), MANIFEST).unwrap();
+        std::fs::write(d.path().join("src/lib.rs"), lib(&rewrite)).unwrap();
+        let r = control(d.path(), "a + b", "a - b", None);
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("live_tree_changed")), Some(false)), "{r}");
+        assert_eq!(r["live_tree_unchanged"], json!(false));
+    }
+
+    /// A test that writes into the live repository's HEAD is seen too, though `.git` is never
+    /// copied.
+    #[test]
+    fn a_write_into_the_live_git_repository_is_detected() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".git")).unwrap();
+        let head = d.path().join(".git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        let write = format!("        std::fs::write({head:?}, \"ref: refs/heads/mine\\n\").unwrap();\n");
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), MANIFEST).unwrap();
+        std::fs::write(d.path().join("src/lib.rs"), lib(&write)).unwrap();
+        let r = control(d.path(), "a + b", "a - b", None);
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("live_tree_changed")), Some(false)), "{r}");
+    }
+
+    /// A failing exit with no test shown failing (here a toolchain whose output we can't read) is
+    /// never a catch.
+    #[test]
+    fn an_unreadable_toolchain_is_never_covered() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Makefile"), "all:\n\t@true\ntest:\n\t@grep -q 5 lib.txt\n").unwrap();
+        std::fs::write(d.path().join("lib.txt"), "5\n").unwrap();
+        let p = NegativeControlParams { file: "lib.txt".into(), find: "5".into(), replace: "6".into(), timeout_secs: None };
+        let r = negative_control(d.path(), &p, &CancelToken::default()).unwrap();
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("tests_not_recognised")), Some(false)), "{r}");
+    }
+
     #[cfg(unix)]
-    mod with_make {
-        use super::super::*;
+    mod links {
+        use super::*;
 
-        /// A project the Make toolchain tests with `make test`: `lib.sh` has a function and a comment,
-        /// `test.sh` checks the function's result.
-        fn project(test_sh: &str) -> tempfile::TempDir {
-            let d = tempfile::tempdir().unwrap();
-            let w = |name: &str, text: &str| std::fs::write(d.path().join(name), text).unwrap();
-            w("Makefile", "all:\n\t@sh -n lib.sh\ntest:\n\t@sh test.sh\n");
-            w("lib.sh", "# a note nothing reads\nadd() { echo $(( $1 + $2 )); }\n");
-            w("test.sh", test_sh);
-            d
-        }
-
-        const GUARD: &str = ". ./lib.sh\n[ \"$(add 2 3)\" = 5 ] || { echo 'add is wrong' >&2; exit 1; }\necho scratch > scratch.txt\n";
-
-        fn control(app: &Path, file: &str, find: &str, replace: &str, secs: Option<u64>) -> Value {
-            let p = NegativeControlParams { file: file.into(), find: find.into(), replace: replace.into(), timeout_secs: secs };
-            negative_control(app, &p, &CancelToken::default()).unwrap()
-        }
-
-        /// Breaking the guarded function is caught, and the project and its test's own writes stay
-        /// out of the live tree.
+        /// A link that leads outside the project is refused before anything runs: a test in the
+        /// copy could write through it.
         #[test]
-        fn breaking_a_guarded_function_is_caught_and_the_project_is_untouched() {
-            let d = project(GUARD);
-            let r = control(d.path(), "lib.sh", "$1 + $2", "$1 - $2", None);
-            assert_eq!((r["verdict"].as_str(), r["covered"].as_bool()), (Some("caught"), Some(true)), "{r}");
-            assert_eq!(r["live_tree_unchanged"], json!(true));
-            assert!(std::fs::read_to_string(d.path().join("lib.sh")).unwrap().contains("$1 + $2"));
-            assert!(!d.path().join("scratch.txt").exists(), "the tests ran in the copy");
+        fn a_link_leading_outside_the_project_could_not_run() {
+            let (d, outside) = (project(&lib("")), tempfile::tempdir().unwrap());
+            std::fs::write(outside.path().join("secret.txt"), "s").unwrap();
+            std::os::unix::fs::symlink(outside.path().join("secret.txt"), d.path().join("out.txt")).unwrap();
+            let r = control(d.path(), "a + b", "a - b", None);
+            assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("symlink_outside_project")), Some(false)), "{r}");
+            assert!(r.get("baseline").is_none(), "nothing ran: {r}");
         }
 
-        /// Changing text nothing depends on leaves the tests passing: reported as no teeth, not
-        /// as covered.
+        /// A link to a file inside the project is copied as that file, so the copy has no link.
         #[test]
-        fn changing_dead_text_is_not_caught() {
-            let d = project(GUARD);
-            let r = control(d.path(), "lib.sh", "a note nothing reads", "another note", None);
-            assert_eq!((r["verdict"].as_str(), r["covered"].as_bool()), (Some("not_caught"), Some(false)), "{r}");
-        }
-
-        /// A mutation that changed nothing, or aimed outside the project, isn't a verdict.
-        #[test]
-        fn a_mutation_that_changes_nothing_could_not_run() {
-            let d = project(GUARD);
-            let reason = |file, find: &str, replace: &str| control(d.path(), file, find, replace, None)["reason"].clone();
-            assert_eq!(reason("lib.sh", "text that is not there", "x"), json!("mutation_no_effect"));
-            assert_eq!(reason("lib.sh", "echo", "echo"), json!("mutation_no_effect"));
-            assert_eq!(reason("lib.sh", "a", "b"), json!("mutation_no_effect"), "text that appears more than once");
-            assert_eq!(reason("../lib.sh", "echo", "print"), json!("bad_file"));
-            assert_eq!(reason("missing.sh", "echo", "print"), json!("bad_file"));
-        }
-
-        /// Tests already failing prove nothing when they fail again, so no verdict is given.
-        #[test]
-        fn a_failing_baseline_could_not_run() {
-            let d = project("exit 1\n");
-            let r = control(d.path(), "lib.sh", "$1 + $2", "$1 - $2", None);
-            assert_eq!((r["verdict"].as_str(), r["reason"].as_str()), (Some("could_not_run"), Some("baseline_failed")), "{r}");
-            assert!(r.get("mutated").is_none(), "the mutated run never happened: {r}");
-        }
-
-        /// A project with no test command to run is never reported as covered.
-        #[test]
-        fn a_project_with_no_tests_could_not_run() {
-            let d = project(GUARD);
-            std::fs::write(d.path().join("Makefile"), "all:\n\t@true\n").unwrap();
-            std::fs::remove_file(d.path().join("test.sh")).unwrap();
-            let r = control(d.path(), "lib.sh", "$1 + $2", "$1 - $2", None);
-            assert_eq!((r["verdict"].as_str(), r["covered"].as_bool(), r["reason"].as_str()), (Some("could_not_run"), Some(false), Some("no_tests")), "{r}");
-        }
-
-        /// A mutant that doesn't build fails the tests for the wrong reason, so it isn't a catch.
-        #[test]
-        fn a_mutation_that_breaks_the_build_is_not_a_catch() {
-            let d = project(GUARD);
-            let r = control(d.path(), "lib.sh", "add() {", "add( {", None);
-            assert_eq!((r["verdict"].as_str(), r["reason"].as_str()), (Some("could_not_run"), Some("mutation_breaks_build")), "{r}");
-        }
-
-        /// A run past its limit is stopped and reported, not waited out.
-        #[test]
-        fn a_run_past_its_limit_could_not_run() {
-            let d = project("sleep 60\n");
-            let r = control(d.path(), "lib.sh", "$1 + $2", "$1 - $2", Some(1));
-            assert_eq!((r["verdict"].as_str(), r["reason"].as_str()), (Some("could_not_run"), Some("timed_out")), "{r}");
-        }
-
-        /// Tests that write into the live project are caught by the fingerprint, and the verdict is
-        /// withdrawn.
-        #[test]
-        fn a_project_that_changes_during_the_control_is_never_covered() {
-            let d = project("");
-            let live = d.path().display();
-            std::fs::write(d.path().join("test.sh"), format!("{GUARD}echo oops > '{live}/stray.txt'\n")).unwrap();
-            let r = control(d.path(), "lib.sh", "$1 + $2", "$1 - $2", None);
-            assert_eq!(
-                (r["verdict"].as_str(), r["covered"].as_bool(), r["reason"].as_str()),
-                (Some("could_not_run"), Some(false), Some("live_tree_changed")),
-                "{r}"
-            );
-            assert_eq!(r["live_tree_unchanged"], json!(false));
+        fn a_link_inside_the_project_is_copied_as_a_file() {
+            let check = "        assert!(!std::fs::symlink_metadata(\"alias.txt\").unwrap().is_symlink());\n        assert_eq!(std::fs::read_to_string(\"alias.txt\").unwrap(), \"data\");\n";
+            let d = project(&lib(check));
+            std::fs::write(d.path().join("data.txt"), "data").unwrap();
+            std::os::unix::fs::symlink("data.txt", d.path().join("alias.txt")).unwrap();
+            let r = control(d.path(), "a + b", "a - b", None);
+            assert_eq!(r["verdict"], json!("caught"), "{r}");
         }
     }
 }

@@ -11,6 +11,8 @@ test = ["cargo", "test", "--quiet"]
 # Every binary prints "test result: ok. N passed; M failed; K ignored"; ignored didn't run.
 count_lines = ["test result:"]
 count_words = ["passed", "failed"]
+fail_lines = ["test result: FAILED"]
+broken_text = ["could not compile", "error[E", "error: linking with"]
 
 [[toolchain]]
 name = "Node.js"
