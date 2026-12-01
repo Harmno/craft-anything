@@ -121,15 +121,24 @@ impl Budget {
     }
 }
 
-/// A small text file of the repository's, read under the budget; None when it isn't there.
+/// A small text file of the repository's, read under the budget. None only when it isn't there:
+/// one that exists but can't be read (a folder, no permission) is an error, because skipping it
+/// would leave part of the repository outside the sandbox and the fingerprint.
 fn read_git_text(path: &Path, budget: &mut Budget) -> Result<Option<String>, Fail> {
+    let unreadable = |why: String| could("project_unreadable", format!("{}: {why}", path.display()));
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(e.to_string())),
+        Ok(m) if !m.is_file() => return Err(unreadable("not a file".into())),
+        Ok(_) => {}
+    }
     match craft_anything_platform::fs::read_file_capped(path, 64 * 1024) {
         Ok(bytes) => {
             budget.bytes(bytes.len() as u64)?;
             Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
         }
         Err(e) if e.code == ErrorCode::OverLimit => Err(Budget::too_large()),
-        Err(_) => Ok(None),
+        Err(e) => Err(unreadable(e.message)),
     }
 }
 
@@ -534,7 +543,11 @@ fn git_state(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<S
         }
         let mut stack = vec![dir.join("refs")];
         while let Some(folder) = stack.pop() {
-            let Ok(read) = std::fs::read_dir(&folder) else { continue };
+            let read = match std::fs::read_dir(&folder) {
+                Ok(read) => read,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(unreadable(&folder, e)),
+            };
             for item in read {
                 stopped(cancel)?;
                 let item = item.map_err(|e| unreadable(&folder, e))?;
@@ -555,7 +568,9 @@ fn git_state(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<S
                     budget.bytes(m.len())?;
                     hash_file(&file, m.len()).map_err(|e| unreadable(&file, e))?
                 }
-                _ => "-".to_string(),
+                Ok(_) => "-".to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "-".to_string(),
+                Err(e) => return Err(unreadable(&file, e)),
             };
             out.push_str(&format!("{}\0{state}\n", file.display()));
         }
@@ -830,6 +845,23 @@ mod tests {
         assert!(too_large(git_state(w.path(), &go, &mut Budget::new())));
     }
 
+    /// A `commondir` that is there but can't be read is an error before anything runs, not a
+    /// repository to skip: skipped, the common repository would be writable and unfingerprinted.
+    #[test]
+    fn a_repository_file_that_exists_but_cannot_be_read_could_not_run() {
+        let (d, _) = writing_into_git();
+        // A folder where the file should be: unreadable as a file on every platform.
+        std::fs::create_dir(d.path().join(".git/commondir")).unwrap();
+        let r = git_state(d.path(), &CancelToken::default(), &mut Budget::new());
+        assert!(matches!(r, Err(Fail::Could("project_unreadable", _))));
+        let r = control_direct(d.path(), "a + b", "a - b");
+        assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("project_unreadable")), Some(false)), "{r}");
+        assert!(r.get("baseline").is_none(), "nothing ran: {r}");
+        // One that isn't there at all is simply no common repository.
+        std::fs::remove_dir(d.path().join(".git/commondir")).unwrap();
+        assert!(git_state(d.path(), &CancelToken::default(), &mut Budget::new()).is_ok());
+    }
+
     // These run `make` or make links, which Windows has neither of by default.
     #[cfg(unix)]
     mod unix_only {
@@ -878,6 +910,24 @@ mod tests {
             let read_only = format!("--ro-bind {0} {0}", live.display());
             // The baseline test, the mutant's build and its test.
             assert_eq!(calls.lines().filter(|l| l.contains(&read_only)).count(), 3, "{calls}");
+        }
+
+        /// A `commondir` the user may not read is unreadable, not absent: the one file that names
+        /// the common repository can't be skipped.
+        #[test]
+        fn a_commondir_without_permission_could_not_run() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let (d, _) = writing_into_git();
+            let common = d.path().join(".git/commondir");
+            std::fs::write(&common, "..").unwrap();
+            std::fs::set_permissions(&common, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // As root the permission isn't enforced and the case can't be made.
+            let enforced = std::fs::read_to_string(&common).is_err();
+            let r = git_state(d.path(), &CancelToken::default(), &mut Budget::new());
+            std::fs::set_permissions(&common, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if enforced {
+                assert!(matches!(r, Err(Fail::Could("project_unreadable", _))));
+            }
         }
 
         /// A link to a file inside the project is copied as that file, so the copy has no link.
