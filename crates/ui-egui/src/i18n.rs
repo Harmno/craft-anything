@@ -3,7 +3,11 @@
 //! time. A string with no translation is shown in English. Tool ids, the CLI and MCP never see
 //! translated text.
 //!
-//! Adding a language: put `xx.tsv` in `i18n/` and add one row to [`LANGUAGES`].
+//! Each language's catalog is a folder, `i18n/<code>/`, whose `.tsv` files `build.rs` joins in
+//! name order. Strings a change adds go in a file of its own in each folder (named for its
+//! branch or roadmap item), so two changes that add strings don't conflict (#1465).
+//!
+//! Adding a language: put its strings in `i18n/xx/core.tsv` and add one row to [`LANGUAGES`].
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
@@ -18,16 +22,31 @@ pub struct LangInfo {
     pub source: &'static str,
 }
 
+/// A language's catalog, as `build.rs` joins it from `i18n/<code>/`.
+macro_rules! catalog {
+    ($code:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/i18n/", $code, ".tsv"))
+    };
+}
+
 pub static LANGUAGES: &[LangInfo] = &[
     LangInfo { code: "en", name: "English", source: "" },
-    LangInfo { code: "de", name: "Deutsch", source: include_str!("i18n/de.tsv") },
-    LangInfo { code: "fr", name: "Français", source: include_str!("fr.tsv") },
-    LangInfo { code: "ja", name: "日本語", source: include_str!("ja.tsv") },
-    LangInfo { code: "zh-hans", name: "简体中文", source: include_str!("i18n/zh-hans.tsv") },
-    LangInfo { code: "zh-hant", name: "繁體中文", source: include_str!("i18n/zh-hant.tsv") },
-    LangInfo { code: "ru", name: "Русский", source: include_str!("i18n/ru.tsv") },
-    LangInfo { code: "ko", name: "한국어", source: include_str!("i18n/ko.tsv") },
-    LangInfo { code: "cs", name: "Čeština", source: include_str!("i18n/cs.tsv") },
+    LangInfo { code: "de", name: "Deutsch", source: catalog!("de") },
+    LangInfo { code: "ka", name: "ქართული", source: catalog!("ka") },
+    LangInfo { code: "fr", name: "Français", source: catalog!("fr") },
+    LangInfo { code: "it", name: "Italiano", source: catalog!("it") },
+    LangInfo { code: "ja", name: "日本語", source: catalog!("ja") },
+    LangInfo { code: "zh-hans", name: "简体中文", source: catalog!("zh-hans") },
+    LangInfo { code: "zh-hant", name: "繁體中文", source: catalog!("zh-hant") },
+    LangInfo { code: "ru", name: "Русский", source: catalog!("ru") },
+    LangInfo { code: "ko", name: "한국어", source: catalog!("ko") },
+    LangInfo { code: "cs", name: "Čeština", source: catalog!("cs") },
+    LangInfo { code: "es", name: "Español", source: catalog!("es") },
+    LangInfo { code: "vi", name: "Tiếng Việt", source: catalog!("vi") },
+    LangInfo { code: "pt-br", name: "Português (Brasil)", source: catalog!("pt-br") },
+    LangInfo { code: "tr", name: "Türkçe", source: catalog!("tr") },
+    LangInfo { code: "th", name: "ไทย", source: catalog!("th") },
+    LangInfo { code: "et", name: "Eesti", source: catalog!("et") },
 ];
 
 /// Match a locale to a registered UI language. An explicit script wins over the region.
@@ -51,6 +70,7 @@ pub fn language_from_tag(tag: &str) -> Option<&'static str> {
                 Some("zh-hans")
             }
         }
+        "pt" => Some("pt-br"),
         _ => LANGUAGES.iter().find(|l| l.code == primary).map(|l| l.code),
     }
 }
@@ -108,13 +128,11 @@ pub fn tr(s: &str) -> String {
     }
 }
 
-/// Translate, then fill `{name}` placeholders.
+/// Translate, then fill `{name}` placeholders in one pass (`platform::text::fill`), so an inserted
+/// value stays literal even when it looks like a placeholder.
 pub fn trf(s: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(s);
-    for (k, v) in args {
-        out = out.replace(&format!("{{{k}}}"), v);
-    }
-    out
+    let template = tr(s);
+    if template.contains('{') { craft_anything_platform::text::fill(&template, args) } else { template }
 }
 
 #[cfg(test)]
@@ -127,9 +145,13 @@ mod tests {
         assert_eq!(m.get("Hello").map(String::as_str), Some("Hola"));
         assert!(!m.contains_key("Empty"));
         assert_eq!(trf("Open {name}", &[("name", "a.exe")]), "Open a.exe");
+        assert_eq!(trf("{a} {b}", &[("a", "{b}"), ("b", "x")]), "{b} x");
         assert_eq!(tr("Untranslated"), "Untranslated");
+        assert_eq!(trf("Untranslated", &[("a", "1")]), "Untranslated");
     }
 
+    /// Script and region matching: an explicit script wins over a region, a registered language
+    /// resolves from any of its regions, and a locale with no catalogue falls back to English.
     #[test]
     fn chinese_scripts_regions_and_fallback() {
         for tag in ["zh", "zh-CN", "zh_SG.UTF-8", "ZH-Hans", "zh-Hans-TW"] {
@@ -143,14 +165,26 @@ mod tests {
         assert_eq!(language_from_tag("fr-CA"), Some("fr"));
         assert_eq!(language_from_tag("de-DE"), Some("de"));
         assert_eq!(language_from_tag("de_AT.UTF-8"), Some("de"));
-        assert_eq!(language_from_tag("es-ES"), None);
-        assert_eq!(preferred_language(["es-ES", "zh-HK", "en-US"]), "zh-hant");
+        assert_eq!(language_from_tag("es-ES"), Some("es"));
+        assert_eq!(language_from_tag("es-MX"), Some("es"));
+        assert_eq!(language_from_tag("sv-SE"), None);
+        assert_eq!(preferred_language(["sv-SE", "zh-HK", "en-US"]), "zh-hant");
+        assert_eq!(language_from_tag("vi-VN"), Some("vi"));
+        assert_eq!(language_from_tag("vi_VN.UTF-8"), Some("vi"));
+        assert_eq!(language_from_tag("pt_BR.UTF-8"), Some("pt-br"));
+        assert_eq!(language_from_tag("pt-PT"), Some("pt-br"));
+        assert_eq!(language_from_tag("tr-TR"), Some("tr"));
+        assert_eq!(language_from_tag("th-TH"), Some("th"));
+        assert_eq!(language_from_tag("th_TH.UTF-8"), Some("th"));
         assert_eq!(preferred_language(["de-DE", "zh-HK"]), "de");
+        assert_eq!(preferred_language(["sv-SE", "vi-VN", "en-US"]), "vi");
         assert_eq!(preferred_language(["en-US", "zh-CN"]), "en");
-        assert_eq!(preferred_language(["es-ES"]), "en");
+        assert_eq!(preferred_language(["sv-SE"]), "en");
         assert_eq!(preferred_language(std::iter::empty::<&str>()), "en");
     }
 
+    /// Every registered catalogue parses, and all of them carry the same key set: a language that
+    /// missed keys would fall back to English mid-interface.
     #[test]
     fn catalogs_are_valid_and_have_matching_keys() {
         fn placeholders(s: &str) -> Vec<&str> {
@@ -159,7 +193,10 @@ mod tests {
             out
         }
         let mut catalogs = Vec::new();
-        for lang in LANGUAGES.iter().filter(|l| matches!(l.code, "zh-hans" | "zh-hant" | "ru" | "ko" | "cs" | "de")) {
+        for lang in LANGUAGES
+            .iter()
+            .filter(|l| matches!(l.code, "zh-hans" | "zh-hant" | "ru" | "ko" | "cs" | "de" | "ka" | "es" | "it" | "vi" | "pt-br" | "tr" | "th" | "et"))
+        {
             let mut keys = std::collections::BTreeSet::new();
             for (i, line) in lang.source.lines().enumerate() {
                 if line.trim().is_empty() || line.starts_with('#') {

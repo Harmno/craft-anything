@@ -19,6 +19,13 @@
         "null"
       ]
     },
+    "agent_session_deep": {
+      "description": "The mode `agent_session` was saved in (`true`: Deep); none: saved before the mode was\nkept, so it is only resumed in Deep (it may have read the original there).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "allowed_actions": {
       "description": "Kinds of agent action the person allowed for this workspace (\"bash:npm\", \"web_fetch\"…).",
       "type": "array",
@@ -30,6 +37,24 @@
     "app_in_root": {
       "description": "The app is the project folder itself: the person's own files, which the builder edits in\nplace, instead of app/.",
       "type": "boolean"
+    },
+    "approvals": {
+      "description": "What the builder's approvals get in this project, by kind of action; a kind that isn't here\nfollows Auto mode ([`ActionKind::default_in`]). The person's, like the budget.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Approval"
+      },
+      "propertyNames": {
+        "enum": [
+          "web",
+          "commands",
+          "outside_files",
+          "publish",
+          "delete_outside",
+          "system",
+          "other_tools"
+        ]
+      }
     },
     "asset_budget_usd": {
       "description": "What generated pictures and 3D models may cost before the person is asked (US dollars).",
@@ -48,6 +73,13 @@
         "null"
       ]
     },
+    "capture_deep": {
+      "description": "The mode the current `capture/` was studied in (`true`: Deep); none: no study by this\nbuild recorded it (a failed study, or a capture copied in), so a run studies again.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "checks": {
       "type": "array",
       "default": [],
@@ -59,6 +91,10 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0
+    },
+    "decompiled": {
+      "description": "The builder has read the original's code (a decompiled function) in this project, in any run.\nDeep mode reminds a builder that hasn't; kept here because every request starts a new run, so\na run-only flag repeated the reminder after each request. An older build drops it when it\nsaves, which costs at most one more reminder, so the format version stays.",
+      "type": "boolean"
     },
     "generate_assets": {
       "description": "The person lets the builder generate pictures and 3D models (paid, so off until they turn\nit on; it also needs a key for an asset provider).",
@@ -118,6 +154,13 @@
     "target": {
       "$ref": "#/$defs/TargetRef"
     },
+    "toolchain": {
+      "description": "The toolchain a move to `stack` was confirmed with (\"Gradle\", for a Java port that wrote\nbuild.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "updated_ms": {
       "type": "integer",
       "format": "uint64",
@@ -129,6 +172,17 @@
       "format": "uint32",
       "default": 0,
       "minimum": 0
+    },
+    "website_language": {
+      "description": "The person's most recent explicit website-language request, after it reached the builder.\nNone predates this record or means no language was explicitly requested.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WebsiteLanguage"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -139,6 +193,26 @@
     "updated_ms"
   ],
   "$defs": {
+    "Approval": {
+      "description": "What an action of one [`ActionKind`] gets.",
+      "oneOf": [
+        {
+          "description": "Done without asking.",
+          "type": "string",
+          "const": "allow"
+        },
+        {
+          "description": "A card for the person, and the builder waits for the answer.",
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "description": "Not done, without asking: the builder is told to find another way.",
+          "type": "string",
+          "const": "refuse"
+        }
+      ]
+    },
     "CheckResult": {
       "description": "One check of the build: whether it works and, when it could be compared with the original,\nhow alike it is. Decisions read `passed` and `similarity`, never `note` (which is for people).",
       "type": "object",
@@ -205,6 +279,10 @@
             "null"
           ],
           "format": "double"
+        },
+        "skipped": {
+          "type": "boolean",
+          "default": false
         },
         "unknowns": {
           "type": "array",
@@ -347,6 +425,39 @@
           },
           "required": [
             "kind"
+          ]
+        }
+      ]
+    },
+    "WebsiteLanguage": {
+      "description": "The latest explicit language instruction handed to a website's builder. `Original` is kept\nexplicitly: clearing the field would revive a language named in the initial request.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "original"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "requested"
+            },
+            "tag": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "tag"
           ]
         }
       ]

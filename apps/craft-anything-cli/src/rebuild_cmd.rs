@@ -16,19 +16,22 @@ use std::time::Duration;
 
 #[derive(Debug, Args)]
 pub struct RebuildArgs {
-    /// A web address, an absolute path to an app, game or file, or `-` for none.
+    /// A web address, an absolute path to an app, game or file, or `-` for none. A folder that
+    /// already holds a project keeps its saved target.
     pub target: String,
-    /// What to make, in your words.
+    /// What to make, in your words; a folder that already holds a project gets it as a follow-up.
     pub request: String,
     /// Where the new project folder goes (default: the projects folder from settings).
     #[arg(long, conflicts_with = "project_folder")]
     pub projects_dir: Option<PathBuf>,
     /// Start the new project in this folder itself (it's added to the project list). If it
-    /// already has files, --existing says what they are.
+    /// already has files, --existing says what they are; if it already holds a project, its saved
+    /// target, settings and stack are kept and the request becomes a follow-up.
     #[arg(long, conflicts_with = "continue_in")]
     pub project_folder: Option<PathBuf>,
-    /// With --project-folder that has files: `edit` (they're the app, edited in place) or
-    /// `start-from` (material to start from; the app is built in app/ beside them).
+    /// With --project-folder that has files and isn't a project yet: `edit` (they're the app,
+    /// edited in place) or `start-from` (material to start from; the app is built in app/ beside
+    /// them).
     #[arg(long, requires = "project_folder", value_parser = ["edit", "start-from"])]
     pub existing: Option<String>,
     /// Continue an existing project folder; the request becomes a follow-up message.
@@ -38,7 +41,8 @@ pub struct RebuildArgs {
     /// the computer stopped); the request is ignored.
     #[arg(long, requires = "continue_in")]
     pub resume: bool,
-    /// The coding agent to use (a backend name from `ai list`).
+    /// The coding agent to use (an enabled backend name from `ai list`, or an installed agent
+    /// such as `Claude Code`).
     #[arg(long)]
     pub backend: Option<String>,
     /// Refinement rounds after the first build.
@@ -71,28 +75,53 @@ pub fn rebuild(cli: &Cli, a: &RebuildArgs) -> u8 {
     }
 }
 
-/// Use the configured agent app, or add the first one found on this computer.
-fn ensure_agent(hub: &AiHub) -> Result<(), ToolError> {
-    if hub.backends().iter().any(|b| b.kind == BackendKind::AgentCli && b.enabled) {
+/// Add the agent app this run asks for, or the first one found when no enabled AI can build.
+fn ensure_agent(hub: &AiHub, requested: Option<&str>) -> Result<(), ToolError> {
+    let configured = hub.backends();
+    // An enabled backend can build, so a run that names none needs no agent app.
+    if requested.is_none() && configured.iter().any(|b| b.enabled) {
         return Ok(());
     }
-    if let Some(d) = hub.detect().into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli) {
+    // A name that is configured is left alone (including a backend that is off): don't add a
+    // second one under the same name; the run itself refuses a backend that is off.
+    if requested.is_some_and(|name| configured.iter().any(|b| b.name == name)) {
+        return Ok(());
+    }
+    // An explicit name may be an installed agent that isn't added yet: add only that one. With no
+    // name, add the first agent found.
+    let report = hub.detect_report();
+    if let Some(d) = report.found.into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
         eprintln!("Using {} ({}).", d.suggestion.name, d.reason);
         hub.add_backend(d.suggestion, None)?;
+    } else {
+        // The agent may be there: say that a search for it gave no answer.
+        for left_out in report.left_out.iter().filter(|l| l.part.finds_agents()) {
+            eprintln!("note: {}", left_out.message());
+        }
     }
     Ok(())
 }
 
+/// The `rebuild` command: open or make the project, start the run, and print its events until it ends.
 fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
     let engine = make_engine(None, cli.deep_for_run())?;
     let hub = AiHub::new(engine.clone());
-    ensure_agent(&hub)?;
+    // Before the build starts, while no session lock is held (#1225).
+    if let Err(e) = hub.ensure_session_id() {
+        log::warn!("couldn't save the OpenCode Go session id: {e}");
+    }
     if a.build_with.is_some() && a.continue_in.is_some() {
         return Err(ToolError::invalid("--build-with is for new projects; a project keeps the stack it was built with.")
             .with_remediation("Leave out --build-with, or start a new project."));
     }
     if a.generate_assets && a.continue_in.is_some() {
         return Err(ToolError::invalid("--generate-assets is for new projects.").with_remediation("Use project-assets-allow for an existing project."));
+    }
+    ensure_agent(&hub, a.backend.as_deref())?;
+    // Refuse an unknown or switched-off name before opening or making a project: a command that
+    // can't build must not leave a new folder behind.
+    if let Some(name) = a.backend.as_deref() {
+        rebuild::builder_backend(&hub.config(), Some(name))?;
     }
     let (ws, message) = match &a.continue_in {
         Some(dir) => (Workspace::open(&std::path::absolute(dir).map_err(|e| ToolError::io(dir.display(), e))?)?, (!a.resume).then(|| a.request.clone())),
@@ -102,6 +131,21 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             let settings = engine.session().settings.clone();
             let existing = a.existing.as_deref().map(|e| if e == "edit" { ExistingFiles::Edit } else { ExistingFiles::StartFrom });
             let folder = a.project_folder.as_deref().map(std::path::absolute).transpose().map_err(|e| ToolError::io("--project-folder", e))?;
+            let attached = folder.as_ref().is_some_and(|f| rebuild::project::has_project(f));
+            if attached {
+                if a.existing.is_some() {
+                    return Err(ToolError::invalid("This folder already holds a project; use --continue-in to continue it."));
+                }
+                if a.build_with.is_some() {
+                    return Err(ToolError::invalid("--build-with is for new projects; a project keeps the stack it was built with.")
+                        .with_remediation("Leave out --build-with, or start a new project."));
+                }
+                if a.generate_assets {
+                    return Err(
+                        ToolError::invalid("--generate-assets is for new projects.").with_remediation("Use project-assets-allow for an existing project.")
+                    );
+                }
+            }
             let place = match (&folder, &a.projects_dir) {
                 (Some(f), _) => Place::At(f, existing),
                 (None, Some(d)) => Place::In(d),
@@ -111,10 +155,13 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             if folder.is_some() {
                 engine.session().remember_project(&ws.root)?;
             }
-            (ws, None)
+            (ws, rebuild::project::attached_request(attached, &a.request))
         }
     };
     println!("Project: {}", ws.root.display());
+    // The saved builder may be off or gone; say who builds once the run has started, so a failed
+    // start doesn't claim an AI that never ran.
+    let replacement = rebuild::builder_replacement(&hub.config(), &ws, a.backend.as_deref());
     // A follow-up shows in the project's feed as the person typed it.
     let shown = message.clone();
     let good_enough = engine.session().settings.build.good_enough;
@@ -126,9 +173,13 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         max_rounds: a.rounds,
         good_enough,
         beginner: !cli.json,
+        clean_room: Some(engine.session().clean_room()),
         ..RunOptions::default()
     };
     let mut run = RebuildRun::start(&hub, ws, opts)?;
+    if let Some(replacement) = replacement {
+        eprintln!("{}", rebuild::replaced_builder_notice(&replacement.saved, &replacement.used));
+    }
     let mut ok = false;
     let mut line_open = false;
     loop {

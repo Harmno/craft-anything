@@ -8,6 +8,14 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_BASE: &str = "https://api.anthropic.com";
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// Whether an address is Anthropic's own API, which speaks this protocol and not OpenAI's (#1100).
+pub fn is_anthropic_api(address: &str) -> bool {
+    crate::openai::https_host_path(address).is_some_and(|(host, _)| host.eq_ignore_ascii_case("api.anthropic.com"))
+}
+/// A picker choice meaning "don't pass `--model`": Claude Code uses the model its own settings
+/// name, which a person may have customised (a custom model, an alias, `opusplan`…). Not a model id.
+pub const CLAUDE_CODE_DEFAULT: &str = "default";
 /// Offered in the model dropdown when the live list can't be fetched.
 pub const MODELS: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"];
 /// Models that offer fewer effort levels than all five (Claude's effort guide), by model id
@@ -26,6 +34,9 @@ pub fn effort_for(model: &str, effort: Effort) -> Effort {
 }
 pub const API_VERSION: &str = "2023-06-01";
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// Lets a request say what happens to a thinking block whose conversation changed since it was
+/// written (`thinking.block_binding`).
+pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub const MAX_TOKENS: u32 = 64_000;
 
 /// Most content blocks we track in one response.
@@ -38,6 +49,8 @@ pub struct Anthropic {
     pub model: String,
     /// Send the server-side fallback header and body field.
     pub fallbacks: bool,
+    /// The AI's own limit on one streamed answer; none uses the defaults.
+    pub stream_limit: Option<std::time::Duration>,
 }
 
 impl Anthropic {
@@ -47,6 +60,7 @@ impl Anthropic {
             api_key,
             model: if model.is_empty() { DEFAULT_MODEL.to_string() } else { model.to_string() },
             fallbacks: true,
+            stream_limit: None,
         }
     }
 
@@ -56,11 +70,8 @@ impl Anthropic {
     }
 
     pub fn headers(&self) -> Vec<(&'static str, String)> {
-        let mut h = vec![("x-api-key", self.api_key.clone()), ("anthropic-version", API_VERSION.to_string())];
-        if self.fallbacks {
-            h.push(("anthropic-beta", FALLBACK_BETA.to_string()));
-        }
-        h
+        let betas = if self.fallbacks { format!("{THINKING_BINDING_BETA},{FALLBACK_BETA}") } else { THINKING_BINDING_BETA.to_string() };
+        vec![("x-api-key", self.api_key.clone()), ("anthropic-version", API_VERSION.to_string()), ("anthropic-beta", betas)]
     }
 
     /// The request body for one streamed turn.
@@ -71,7 +82,10 @@ impl Anthropic {
             "stream": true,
             "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
             "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
-            "thinking": {"type": "adaptive", "display": "summarized"},
+            // Summarising or trimming earlier turns, or a resumed build's new system prompt, changes
+            // what an earlier thinking block was written after; the API then drops that block
+            // and the ones after it instead of refusing the whole request (#1585).
+            "thinking": {"type": "adaptive", "display": "summarized", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
             "output_config": {"effort": effort_for(&self.model, req.effort).as_str()},
         });
         if !req.tools.is_empty() {
@@ -100,17 +114,42 @@ impl Anthropic {
         {
             m.insert("fallbacks".into(), json!("default"));
         }
+        mark_conversation_for_cache(&mut body);
         body
     }
 
     /// Model ids available to this key.
     pub fn list_models(&self, timeout: std::time::Duration) -> Result<Vec<String>, ToolError> {
         let agent = http::quick_agent(timeout);
-        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers())?;
+        let deadline = std::time::Instant::now() + timeout;
+        let v = http::get_json(&agent, "Anthropic", &self.url("models"), &self.headers(), deadline)?;
         Ok(v.get("data")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
             .unwrap_or_default())
+    }
+}
+
+/// Put a cache breakpoint on the conversation's last block, so the next step of a tool loop reads
+/// everything up to here from the cache instead of paying for all of it again. With the tools' and
+/// the system prompt's, that's three of the four breakpoints a request may have. A thinking block
+/// can't carry one, and an empty text block can't be cached, so the last other block takes it.
+fn mark_conversation_for_cache(body: &mut Value) {
+    let cacheable = |b: &Value| match b.get("type").and_then(Value::as_str) {
+        Some("thinking" | "redacted_thinking") => false,
+        Some("text") => b.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
+        _ => true,
+    };
+    if let Some(block) = body
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .and_then(|m| m.last_mut())
+        .and_then(|m| m.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|c| c.iter_mut().rev().find(|b| cacheable(b)))
+        .and_then(Value::as_object_mut)
+    {
+        block.insert("cache_control".into(), json!({"type": "ephemeral"}));
     }
 }
 
@@ -122,14 +161,21 @@ pub fn message_json(m: &Msg) -> Value {
     let content: Vec<Value> = m
         .blocks
         .iter()
-        .map(|b| match b {
-            Block::Text { text } => json!({"type": "text", "text": text}),
-            Block::Thinking { thinking, signature } => json!({"type": "thinking", "thinking": thinking, "signature": signature}),
-            Block::RedactedThinking { data } => json!({"type": "redacted_thinking", "data": data}),
-            Block::ToolUse { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
-            Block::ToolResult { tool_use_id, content, is_error } => {
-                json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error})
-            }
+        .filter_map(|b| {
+            Some(match b {
+                Block::Text { text } => json!({"type": "text", "text": text}),
+                Block::Thinking { thinking, signature } => json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+                Block::RedactedThinking { data } => json!({"type": "redacted_thinking", "data": data}),
+                Block::ToolUse { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
+                Block::ToolExtra { .. } => return None,
+                Block::ToolResult { tool_use_id, content, is_error } => {
+                    json!({"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error})
+                }
+                Block::Image { name, data, .. } if data.is_empty() => json!({"type": "text", "text": Block::image_note(name)}),
+                Block::Image { media_type, data, .. } => {
+                    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+                }
+            })
         })
         .collect();
     json!({"role": role, "content": content})
@@ -302,13 +348,13 @@ impl StreamState {
             None => return Err(ToolError::new(ErrorCode::Truncated, "The answer stream ended early.").with_remediation("Try again.")),
         };
         let model = if self.model.is_empty() { fallback_model.to_string() } else { self.model };
-        Ok(TurnResult { message: Msg { role: Speaker::Assistant, blocks }, stop, usage: self.usage, model })
+        Ok(TurnResult { message: Msg { role: Speaker::Assistant, blocks }, stop, usage: self.usage, model, follow_up: None })
     }
 }
 
 impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-        let agent = http::stream_agent();
+        let agent = http::stream_agent(self.stream_limit);
         let reader = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req))?;
         let mut state = StreamState::default();
         http::parse_sse(reader, |ev| {
@@ -343,6 +389,17 @@ mod tests {
     use super::*;
     use crate::model::Effort;
 
+    /// #1100: Anthropic's own address is told apart by its host, not by a look-alike.
+    #[test]
+    fn anthropics_own_address_is_recognised() {
+        for yes in ["https://api.anthropic.com/v1", "https://api.anthropic.com", "HTTPS://API.Anthropic.com/v1/"] {
+            assert!(is_anthropic_api(yes), "{yes}");
+        }
+        for no in ["http://api.anthropic.com/v1", "https://api.anthropic.com.example.test/v1", "https://proxy.test/api.anthropic.com/v1", "api.anthropic.com"] {
+            assert!(!is_anthropic_api(no), "{no}");
+        }
+    }
+
     #[test]
     fn body_has_required_fields() {
         let a = Anthropic::new(None, "k".into(), "");
@@ -361,11 +418,53 @@ mod tests {
         assert!(b["tools"][0].get("cache_control").is_none());
         assert_eq!(b["tools"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(b["system"][0]["cache_control"]["type"], "ephemeral");
-        assert!(a.headers().iter().any(|(k, v)| *k == "anthropic-beta" && v == FALLBACK_BETA));
+        // #1585: a thinking block from before a summary is dropped, not a reason to refuse the turn.
+        assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        let betas = |a: &Anthropic| a.headers().into_iter().find(|(k, _)| *k == "anthropic-beta").map(|(_, v)| v).unwrap_or_default();
+        assert_eq!(betas(&a).split(',').collect::<Vec<_>>(), [THINKING_BINDING_BETA, FALLBACK_BETA]);
         let mut off = a.clone();
         off.fallbacks = false;
-        assert!(off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10 }).get("fallbacks").is_none());
-        assert!(off.headers().iter().all(|(k, _)| *k != "anthropic-beta"));
+        let without = off.body(&TurnRequest { system: "s", messages: &msgs, tools: &[], effort: Effort::Low, max_tokens: 10 });
+        assert!(without.get("fallbacks").is_none());
+        assert_eq!(without["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        assert_eq!(betas(&off), THINKING_BINDING_BETA, "block_binding is refused without its beta header");
+    }
+
+    /// Each step of a tool loop sends the whole conversation again. A cache breakpoint on its last
+    /// block lets the next step read everything before it from the cache instead of paying for it.
+    #[test]
+    fn the_conversation_so_far_is_marked_for_the_cache() {
+        let a = Anthropic::new(None, "k".into(), "");
+        let tools = vec![ToolDef { name: "a".into(), description: "d".into(), schema: json!({"type": "object"}) }];
+        let body = |msgs: &[Msg]| a.body(&TurnRequest { system: "s", messages: msgs, tools: &tools, effort: Effort::High, max_tokens: 10 });
+        let marked = |b: &Value| -> Vec<String> {
+            let mut at = Vec::new();
+            for (i, m) in b["messages"].as_array().into_iter().flatten().enumerate() {
+                for (j, block) in m["content"].as_array().into_iter().flatten().enumerate() {
+                    if block.get("cache_control").is_some() {
+                        at.push(format!("{i}/{j}"));
+                    }
+                }
+            }
+            at
+        };
+        let thinking = || Block::Thinking { thinking: "plan".into(), signature: "SIG".into() };
+        let call = Msg { role: Speaker::Assistant, blocks: vec![thinking(), Block::ToolUse { id: "t1".into(), name: "a".into(), input: json!({}) }] };
+        let results = Msg {
+            role: Speaker::User,
+            blocks: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "one".into(), is_error: false }, Block::Text { text: "and then".into() }],
+        };
+        let steps = vec![Msg::user_text("hi"), call, results];
+        let b = body(&steps);
+        assert_eq!(marked(&b), ["2/1"], "only the last block of the last message");
+        assert_eq!(b["messages"][2]["content"][1]["cache_control"]["type"], "ephemeral");
+        assert!(b["system"][0].get("cache_control").is_some() && b["tools"][0].get("cache_control").is_some());
+
+        // A thinking block can't carry a breakpoint: the one before it does.
+        let ends_thinking = vec![Msg::user_text("hi"), Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "so".into() }, thinking()] }];
+        assert_eq!(marked(&body(&ends_thinking)), ["1/0"]);
+        // A request with no messages (the pace probe) is sent as before.
+        assert!(marked(&body(&[])).is_empty());
     }
 
     /// Every level goes to a model that has it; one that lacks it gets the nearest level below.

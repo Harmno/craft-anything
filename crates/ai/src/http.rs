@@ -1,9 +1,10 @@
 //! HTTP plumbing: one ureq agent (rustls), JSON POST with streamed responses, and an SSE parser.
 
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::retry;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Generic, non-identifying User-Agent.
 pub const USER_AGENT: &str = "CraftAnything-dev";
@@ -21,9 +22,28 @@ pub fn agent(connect: Duration, first_byte: Duration, body: Duration) -> ureq::A
         .new_agent()
 }
 
-/// The agent for streamed model turns.
-pub fn stream_agent() -> ureq::Agent {
-    agent(Duration::from_secs(15), Duration::from_secs(300), Duration::from_secs(60 * 60))
+/// How long a streamed answer may take unless its AI sets `timeout_secs`.
+pub const STREAM_BODY: Duration = Duration::from_secs(60 * 60);
+/// How long to wait for a streamed answer to start unless its AI sets `timeout_secs`.
+pub const STREAM_FIRST_BYTE: Duration = Duration::from_secs(300);
+
+/// The agent for streamed model turns. `limit` is the AI's own `timeout_secs`: it bounds the wait
+/// for the answer to start as well as the whole answer, as a request queued behind another tool's
+/// on a shared server gets no bytes until its turn (#1239). Without one, the defaults apply.
+pub fn stream_agent(limit: Option<Duration>) -> ureq::Agent {
+    agent(Duration::from_secs(15), limit.unwrap_or(STREAM_FIRST_BYTE), limit.unwrap_or(STREAM_BODY))
+}
+
+/// Whether a request's error says the server took it and didn't answer in time: its address is
+/// right, and it may still be starting or loading a model.
+pub fn was_reached(e: &ToolError) -> bool {
+    e.details.as_ref().and_then(|d| d.get("reached")).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Whether a failure was a call cut short by a signal on this computer, not the server or the
+/// connection. Its own remediation says so, so a caller must not replace it with address advice.
+pub fn interrupted(e: &ToolError) -> bool {
+    e.details.as_ref().and_then(|d| d.get("interrupted")).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The agent for quick calls (model lists, probes).
@@ -31,36 +51,144 @@ pub fn quick_agent(total: Duration) -> ureq::Agent {
     agent(total, total, total)
 }
 
-fn net_error(what: &str, e: ureq::Error) -> ToolError {
-    let timeout = matches!(e, ureq::Error::Timeout(_));
-    let code = if timeout { ErrorCode::TimedOut } else { ErrorCode::EngineMissing };
-    ToolError::new(code, format!("Couldn't reach {what}: {e}"))
-        .with_remediation("Check your internet connection or that the server is running, then try again.")
+/// A request that failed before any answer came. A server on this computer (Ollama, LM Studio) is
+/// told apart: the internet has nothing to do with it, and one that took the request but didn't
+/// start answering was reached, so "Couldn't reach" misled (a large model still loading, #1239).
+fn net_error(what: &str, url: &str, e: ureq::Error) -> ToolError {
+    // A signal that reaches this thread (a child process ending elsewhere, for one) cuts the call
+    // short: that says nothing about the AI or the connection, and a sent request may be billed.
+    if matches!(&e, ureq::Error::Io(io) if retry::interrupted(io)) {
+        return ToolError::new(ErrorCode::ProgramFailed, format!("{what} was interrupted before it answered: {e}"))
+            .with_remediation("A signal on this computer cut the call short, not the AI: the request may have reached it, so check before sending it again.")
+            .with_details(serde_json::json!({"interrupted": true}));
+    }
+    let local = is_this_computer(url);
+    const LONGER: &str = "To wait longer, set timeout_secs (in seconds) for this AI under [[ai.backends]] in config.toml; the wait is five minutes unless set.";
+    if matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse | ureq::Timeout::Global | ureq::Timeout::PerCall)) {
+        let why = if local {
+            "A large model may still be loading, or reading a long prompt: a smaller context length in the server's settings makes both faster."
+        } else {
+            "A server busy with another tool's work may need longer."
+        };
+        // `reached`: the server took the request, so its address is right (#1429). The phase
+        // timeouts fire before the global cap when opening the connection is the problem.
+        let answer =
+            if matches!(e, ureq::Error::Timeout(ureq::Timeout::RecvResponse)) { "didn't start answering in time" } else { "didn't finish answering in time" };
+        return ToolError::new(ErrorCode::TimedOut, format!("{what} took the request but {answer}."))
+            .with_remediation(format!("{why} {LONGER}"))
+            .with_details(serde_json::json!({ "reached": true }));
+    }
+    let code = if matches!(e, ureq::Error::Timeout(_)) { ErrorCode::TimedOut } else { ErrorCode::EngineMissing };
+    let remediation = if local {
+        "Check that the server is running on this computer at this AI's address, then try again."
+    } else {
+        "Check your internet connection or that the server is running, then try again."
+    };
+    ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation)
+}
+
+/// Whether `url` points at this computer: `localhost`, a `127.x.x.x` address or `::1`.
+pub(crate) fn is_this_computer(url: &str) -> bool {
+    let host = host_of(url);
+    host == "localhost" || host.ends_with(".localhost") || host == "::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The host part of `url`, lower-cased, without port, user or brackets.
+pub(crate) fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        // `[::1]:11434`
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.rsplit_once(':').map_or(host_port, |(h, _)| h),
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Turn a non-2xx response into a plain error. Keys are never echoed.
 pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
-    let detail: String = serde_json::from_str::<Value>(body)
-        .ok()
-        .map(|value| response_detail(&value).unwrap_or_else(|| "The service didn't provide an error message.".into()))
-        .unwrap_or_else(|| body.chars().take(300).collect())
-        .chars()
-        .take(1000)
-        .collect();
+    // Gemini's OpenAI-compatible endpoint wraps its error in a one-item array.
+    let parsed = serde_json::from_str::<Value>(body).ok().map(|v| if let Value::Array(a) = &v { a.first().cloned().unwrap_or(v) } else { v });
+    let full = parsed.as_ref().map(|value| response_detail(value).unwrap_or_else(|| "The service didn't provide an error message.".into()));
+    // The window is read from the whole message: the shortened one may cut it off.
+    let overflow = context_overflow(full.as_deref().unwrap_or(body));
+    // Ollama fits a long prompt to its context by dropping the oldest messages; once the person's
+    // request is among them, a Qwen 3.8 model refuses what's left with this, and no retry fits (#1245).
+    let lower = full.as_deref().unwrap_or(body).to_ascii_lowercase();
+    let dropped_request = overflow.is_none() && lower.contains("no user query found in messages");
+    let too_large = status == 413 || request_too_large(&lower);
+    let detail: String = full.unwrap_or_else(|| body.chars().take(300).collect()).chars().take(1000).collect();
     let (code, remediation) = match status {
+        _ if dropped_request => (ErrorCode::BadSettings, ""),
         401 | 403 => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
         404 => (ErrorCode::BadSettings, "The model or address wasn't found. Check the model name and base URL."),
         408 | 504 => (ErrorCode::TimedOut, "The service took too long. Try again."),
+        413 | 429 if too_large => (
+            ErrorCode::OverLimit,
+            "The request is larger than this service accepts, so waiting doesn't help. Use a plan with a higher limit or another model, or set a lower context_tokens for this AI in Settings → AI.",
+        ),
         429 => (ErrorCode::OverLimit, "You've hit a rate or spending limit. Wait a moment or check your plan."),
         500..=599 => (ErrorCode::EngineMissing, "The service is having trouble. Try again soon, or use another backend."),
         _ => (ErrorCode::BadInput, "The request was rejected; see the message."),
     };
-    let provider = serde_json::from_str::<Value>(body)
-        .ok()
+    let provider = parsed
+        .as_ref()
         .and_then(|v| v.pointer("/error/code").and_then(Value::as_str).or_else(|| v.pointer("/error/type").and_then(Value::as_str)).map(str::to_string));
-    ToolError::new(code, format!("{what} answered {status}: {detail}"))
-        .with_remediation(remediation)
-        .with_details(serde_json::json!({"status": status, "provider_error": provider}))
+    const RAISE: &str = "Give the model a larger context in its server (Ollama: the Context length setting or OLLAMA_CONTEXT_LENGTH; \
+                         LM Studio: the model's Context Length), or set context_tokens for this AI in Settings → AI so less is sent.";
+    let remediation = match overflow {
+        Some((window, _)) => format!("The conversation is longer than the model's context window ({window} tokens). {RAISE}"),
+        None if dropped_request => format!(
+            "The conversation is longer than the context the server gives this model, so the server left out its earliest \
+             messages, the request among them. {RAISE}"
+        ),
+        None => remediation.to_string(),
+    };
+    ToolError::new(code, format!("{what} answered {status}: {detail}")).with_remediation(remediation).with_details(serde_json::json!({
+        "status": status,
+        "provider_error": provider,
+        "context_window": overflow.map(|o| o.0),
+        "prompt_tokens": overflow.and_then(|o| o.1),
+        "context_overflow": overflow.is_some() || dropped_request,
+        "request_too_large": too_large,
+        "affordable_tokens": if status == 402 { affordable_tokens(&lower) } else { None },
+    }))
+}
+
+/// Whether a service says one request is larger than its per-minute token limit. OpenAI answers that
+/// with the status and code of a rate limit, and Groq with its code, but it never fits (#2379).
+pub(crate) fn request_too_large(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("request too large")
+}
+
+/// The answer length OpenRouter says a key can still pay for: "You requested up to 131072 tokens,
+/// but can only afford 35063" (#1213).
+fn affordable_tokens(lower: &str) -> Option<u64> {
+    let (_, rest) = lower.split_once("can only afford ")?;
+    rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+}
+
+/// The context window a server says a request didn't fit in, and the request's size when it says
+/// that too (#962). Local servers word it as llama.cpp does ("request (69944 tokens) exceeds the
+/// available context size (65536 tokens)"), OpenAI-style ones as "maximum context length is 8192
+/// tokens ... you requested 9000 tokens (8000 in the messages, 1000 in the completion)". The size
+/// is the prompt's: OpenAI's total counts the answer it asked room for, so only the part "in the
+/// messages" is taken, and none when it isn't given.
+pub fn context_overflow(message: &str) -> Option<(u64, Option<u64>)> {
+    let m = message.to_ascii_lowercase();
+    let number = |text: &str| -> Option<u64> {
+        let digits: String = text.trim_start().chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok().filter(|n| *n > 0)
+    };
+    let after = |marker: &str| m.split_once(marker).and_then(|(_, rest)| number(rest));
+    let window = after("available context size (").or_else(|| after("maximum context length is"))?;
+    let in_messages = || {
+        let (_, requested) = m.split_once("requested")?;
+        let (_, inner) = requested.split_once('(')?;
+        inner.split_once(" in the messages").and_then(|(n, _)| number(n))
+    };
+    Some((window, after("request (").or_else(in_messages)))
 }
 
 /// Read only the human-readable fields, never serialise an arbitrary provider payload.
@@ -114,7 +242,7 @@ pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
-    let resp = req.send(body.to_string()).map_err(|e| net_error(what, e))?;
+    let resp = req.send(body.to_string()).map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
@@ -128,19 +256,61 @@ pub fn post_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, S
     Ok(Box::new(resp.into_body().into_reader()))
 }
 
-/// GET JSON.
-pub fn get_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)]) -> Result<Value, ToolError> {
-    let mut req = agent.get(url);
+/// How many times a GET cut short by a signal is tried in all.
+const GET_TRIES: u32 = 3;
+
+/// GET JSON. A GET is safe to repeat, unlike a POST that may already be billed, so a call cut
+/// short by a signal on this computer is simply made again within `deadline`.
+pub fn get_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], deadline: Instant) -> Result<Value, ToolError> {
+    get_json_within(deadline, |left| get_json_once(agent, what, url, headers, left)).map_err(get_error)
+}
+
+/// The retry loop `get_json` uses, with the call separate so a test can cut it short.
+fn get_json_within(deadline: Instant, call: impl FnMut(Duration) -> Result<Value, ToolError>) -> Result<Value, ToolError> {
+    retry::when_interrupted(GET_TRIES, deadline, call, interrupted)
+}
+
+/// One GET attempt, with every phase bounded by the time left so a retry stays inside the caller's
+/// deadline. The phase timeouts keep their own kind (a reached-but-slow server still says so); the
+/// global timeout is a hair later so it only caps the whole attempt.
+fn get_json_once(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], left: Duration) -> Result<Value, ToolError> {
+    let mut req = agent
+        .get(url)
+        .config()
+        .timeout_resolve(Some(left))
+        .timeout_connect(Some(attempt_connect(agent, left)))
+        .timeout_recv_response(Some(left))
+        .timeout_recv_body(Some(left))
+        // One connect's worth of slack lets the phase timeout be reported (a reached-but-slow
+        // server still says so); the global cap only stops a phase from running past the budget.
+        .timeout_global(Some(left.saturating_mul(2).saturating_add(Duration::from_millis(1))))
+        .build();
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
-    let resp = req.call().map_err(|e| net_error(what, e))?;
+    let resp = req.call().map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
-    let text = resp.into_body().read_to_string().map_err(|e| net_error(what, e))?;
+    let text = resp.into_body().read_to_string().map_err(|e| net_error(what, url, e))?;
     if !(200..300).contains(&status) {
         return Err(status_error(what, status, &text));
     }
     serde_json::from_str(&text).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("{what} sent JSON we couldn't read: {e}")))
+}
+
+/// The connection budget for one GET: no more than the time left, and no more than the agent's
+/// own connect limit when it has one. A shorter configured connect timeout must not be widened to
+/// the whole answer wait.
+fn attempt_connect(agent: &ureq::Agent, left: Duration) -> Duration {
+    agent.config().timeouts().connect.map_or(left, |connect| connect.min(left))
+}
+
+/// A GET that stayed interrupted after its tries: repeating a read is safe, so it doesn't get the
+/// POST warning about a request that may already be billed.
+fn get_error(mut e: ToolError) -> ToolError {
+    if interrupted(&e) {
+        e.remediation = Some("A signal on this computer kept cutting the request short. Try again: reading is safe to repeat.".into());
+    }
+    e
 }
 
 /// One server-sent event.
@@ -155,6 +325,21 @@ const MAX_SSE_LINE: usize = 8 * 1024 * 1024;
 /// Most data retained for one event, including newlines between its `data:` fields.
 const MAX_SSE_EVENT_DATA: usize = 8 * 1024 * 1024;
 
+/// A stream that stopped mid-answer. One that ran out of time says how to give it more (#1096).
+/// `BufRead::read_until` already retries an interrupted read, so a failure here is a broken
+/// stream or a short answer, not a signal on this computer.
+fn stream_broke_off(e: std::io::Error) -> ToolError {
+    let e = ureq::Error::from(e);
+    let err = ToolError::new(ErrorCode::EngineMissing, format!("The stream broke off: {e}"));
+    match e {
+        ureq::Error::Timeout(ureq::Timeout::RecvBody) => err.with_remediation(
+            "The answer took longer than this AI's time limit (one hour unless set). A slow local model may need longer: set \
+             timeout_secs (in seconds) for this AI under [[ai.backends]] in config.toml.",
+        ),
+        _ => err,
+    }
+}
+
 /// Parse an SSE stream, calling `f` for each event. `f` returns false to stop early.
 /// Handles CRLF, multi-line `data:`, comments (`:`), and a final event without a blank line.
 pub fn parse_sse<R: Read>(r: R, mut f: impl FnMut(SseEvent) -> Result<bool, ToolError>) -> Result<(), ToolError> {
@@ -164,10 +349,7 @@ pub fn parse_sse<R: Read>(r: R, mut f: impl FnMut(SseEvent) -> Result<bool, Tool
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = (&mut reader)
-            .take(MAX_SSE_LINE as u64)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The stream broke off: {e}")))?;
+        let n = (&mut reader).take(MAX_SSE_LINE as u64).read_until(b'\n', &mut line).map_err(stream_broke_off)?;
         if n == 0 {
             break;
         }
@@ -219,6 +401,154 @@ pub fn parse_sse<R: Read>(r: R, mut f: impl FnMut(SseEvent) -> Result<bool, Tool
 mod tests {
     use super::*;
 
+    /// #1096: a stream that ran out of time says which setting gives it more; another break doesn't.
+    #[test]
+    fn a_stream_that_ran_out_of_time_says_how_to_give_it_more() {
+        struct Fails(fn() -> ureq::Error);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err((self.0)().into_io())
+            }
+        }
+        let timed_out = parse_sse(Fails(|| ureq::Error::Timeout(ureq::Timeout::RecvBody)), |_| Ok(true)).unwrap_err();
+        assert!(timed_out.message.contains("timeout"), "{}", timed_out.message);
+        assert!(timed_out.remediation.as_deref().is_some_and(|r| r.contains("timeout_secs")), "{timed_out:?}");
+        let cut = parse_sse(Fails(|| ureq::Error::ConnectionFailed), |_| Ok(true)).unwrap_err();
+        assert!(cut.remediation.is_none(), "{cut:?}");
+    }
+
+    /// An interrupted send isn't the AI being unreachable: a signal on this computer cut the call
+    /// short, and a request that may already have been billed must not read as a transient server
+    /// problem.
+    #[test]
+    fn an_interrupted_call_is_not_an_unreachable_ai() {
+        let e = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        let err = net_error("Ollama", "http://127.0.0.1:11434/v1/chat/completions", e);
+        assert_eq!((err.code, err.retryable), (ErrorCode::ProgramFailed, false), "{err:?}");
+        assert!(err.message.contains("interrupted"), "{err:?}");
+        assert!(!err.message.contains("Couldn't reach"), "{err:?}");
+        assert!(interrupted(&err), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("may have reached")), "{err:?}");
+    }
+
+    /// A GET is safe to repeat, so a signal that cuts one short is tried again rather than
+    /// reported as an interrupted or unreachable call. After the tries, the interrupted error is
+    /// kept; another failure is the server's answer and is returned at once.
+    #[test]
+    fn an_interrupted_get_is_asked_again() {
+        let cut = || net_error("Ollama", "http://127.0.0.1:11434/v1/models", ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::Interrupted)));
+        let mut calls = 0;
+        let got = get_json_within(Instant::now() + Duration::from_secs(30), |_| {
+            calls += 1;
+            if calls < 3 { Err(cut()) } else { Ok(serde_json::json!({"data": []})) }
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(got.unwrap()["data"], serde_json::json!([]));
+
+        let mut calls = 0;
+        let failed = get_json_within(Instant::now() + Duration::from_secs(30), |_| {
+            calls += 1;
+            Err(cut())
+        });
+        assert_eq!(calls, GET_TRIES);
+        let failed = get_error(failed.unwrap_err());
+        assert!(interrupted(&failed), "{failed:?}");
+        assert!(failed.remediation.as_deref().is_some_and(|r| r.contains("reading is safe")), "{failed:?}");
+        assert!(!failed.remediation.as_deref().unwrap_or_default().contains("billed"), "{failed:?}");
+
+        let mut calls = 0;
+        let failed = get_json_within(Instant::now() + Duration::from_secs(30), |_| {
+            calls += 1;
+            Err(net_error("Ollama", "http://127.0.0.1:11434/v1/models", ureq::Error::ConnectionFailed))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(failed.unwrap_err().code, ErrorCode::EngineMissing);
+    }
+
+    /// A shorter configured connect timeout is kept, not widened to the whole answer wait.
+    #[test]
+    fn a_short_configured_connect_timeout_is_kept() {
+        let short = agent(Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(attempt_connect(&short, Duration::from_secs(3)), Duration::from_secs(1));
+        assert_eq!(attempt_connect(&short, Duration::from_millis(500)), Duration::from_millis(500));
+        let unset = ureq::Agent::config_builder().build().new_agent();
+        assert_eq!(attempt_connect(&unset, Duration::from_secs(2)), Duration::from_secs(2));
+    }
+
+    /// A global cap that fires after the connection was opened is still a reached server, not an
+    /// unreachable one; the per-phase timeouts fire first when opening the connection is the
+    /// problem.
+    #[test]
+    fn a_global_timeout_after_reaching_the_server_says_it_was_reached() {
+        let err = net_error("Ollama", "https://ollama.example.com/v1", ureq::Error::Timeout(ureq::Timeout::Global));
+        assert_eq!(err.code, ErrorCode::TimedOut, "{err:?}");
+        assert!(was_reached(&err), "{err:?}");
+        assert!(err.message.contains("took the request") && err.message.contains("finish answering"), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("timeout_secs")), "{err:?}");
+    }
+
+    /// #1239: an answer that never started (a server busy with another tool's work) says which
+    /// setting gives it longer; a server that can't be reached still says to check it.
+    #[test]
+    fn an_answer_that_never_started_says_how_to_wait_longer() {
+        for url in ["http://127.0.0.1:11434/v1/chat/completions", "https://ollama.example.com/v1/chat/completions"] {
+            let queued = net_error("Ollama", url, ureq::Error::Timeout(ureq::Timeout::RecvResponse));
+            assert_eq!(queued.code, ErrorCode::TimedOut);
+            assert!(queued.remediation.as_deref().is_some_and(|r| r.contains("timeout_secs")), "{queued:?}");
+            // It was reached: not "Couldn't reach", and nothing about the internet.
+            assert_eq!(queued.message, "Ollama took the request but didn't start answering in time.");
+            assert!(!queued.remediation.as_deref().unwrap_or_default().contains("internet"), "{queued:?}");
+            let down = net_error("Ollama", url, ureq::Error::ConnectionFailed);
+            assert!(down.message.starts_with("Couldn't reach Ollama"), "{down:?}");
+            assert!(down.remediation.as_deref().is_some_and(|r| r.contains("server is running")), "{down:?}");
+        }
+    }
+
+    /// An AI on this computer: a model may still be loading, and the internet isn't involved.
+    #[test]
+    fn a_server_on_this_computer_is_not_told_to_check_the_internet() {
+        let local = "http://localhost:11434/v1/chat/completions";
+        let queued = net_error("Ollama (local)", local, ureq::Error::Timeout(ureq::Timeout::RecvResponse));
+        let advice = queued.remediation.unwrap_or_default();
+        assert!(advice.contains("still be loading") && advice.contains("context length") && advice.contains("timeout_secs"), "{advice}");
+        for e in [ureq::Error::ConnectionFailed, ureq::Error::Timeout(ureq::Timeout::Connect)] {
+            let down = net_error("Ollama (local)", local, e);
+            let advice = down.remediation.unwrap_or_default();
+            assert!(advice.contains("on this computer") && !advice.contains("internet"), "{advice}");
+        }
+        let remote = net_error("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", ureq::Error::ConnectionFailed);
+        assert!(remote.remediation.unwrap_or_default().contains("internet connection"));
+        let remote = net_error("Ollama", "https://ollama.example.com/v1", ureq::Error::Timeout(ureq::Timeout::RecvResponse));
+        assert!(!remote.remediation.unwrap_or_default().contains("still be loading"), "a remote server gets the queue advice");
+    }
+
+    #[test]
+    fn loopback_addresses_are_this_computer() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST/api",
+            "http://127.0.0.1:1234",
+            "http://127.1.2.3:8080/x",
+            "http://[::1]:11434/v1",
+            "http://user:pw@localhost:11434",
+            "http://ollama.localhost:11434",
+            "localhost:11434",
+        ] {
+            assert!(is_this_computer(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "http://192.168.1.20:11434/v1",
+            "http://localhost.example.com/v1",
+            "http://[::2]:11434",
+            "http://example.com/?next=http://localhost",
+            "http://127.0.0.1.example.com",
+            "",
+        ] {
+            assert!(!is_this_computer(url), "{url}");
+        }
+    }
+
     fn collect(s: &str) -> Vec<SseEvent> {
         let mut v = Vec::new();
         parse_sse(s.as_bytes(), |e| {
@@ -227,6 +557,58 @@ mod tests {
         })
         .unwrap();
         v
+    }
+
+    #[test]
+    fn a_full_context_window_is_read_from_the_servers_words() {
+        let ollama = "request (69944 tokens) exceeds the available context size (65536 tokens), try increasing it";
+        assert_eq!(context_overflow(ollama), Some((65536, Some(69944))));
+        // OpenAI's "requested" counts the answer's room too: only the part in the messages is the prompt.
+        let openai = "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (8000 in the messages, 1000 in the completion).";
+        assert_eq!(context_overflow(openai), Some((8192, Some(8000))));
+        assert_eq!(context_overflow("maximum context length is 8192 tokens. However, you requested 9000 tokens."), Some((8192, None)));
+        assert_eq!(context_overflow("maximum context length is 4096 tokens"), Some((4096, None)));
+        for other in ["Invalid request: the message at position 64 must not be empty", "context size (abc tokens)", "", "available context size ("] {
+            assert_eq!(context_overflow(other), None, "{other:?}");
+        }
+        let body = serde_json::json!({"error": {"message": ollama}}).to_string();
+        let e = status_error("Ollama (local)", 400, &body);
+        let details = e.details.unwrap();
+        assert_eq!((details["context_window"].as_u64(), details["prompt_tokens"].as_u64()), (Some(65536), Some(69944)));
+        assert!(e.remediation.unwrap().contains("OLLAMA_CONTEXT_LENGTH"));
+        // A long message is read whole, though only its first 1000 characters are shown.
+        let long = format!("{} {ollama}", "x".repeat(2000));
+        let e = status_error("Ollama (local)", 400, &serde_json::json!({"error": {"message": long}}).to_string());
+        assert!(!e.message.contains("65536"), "the shown message is shortened");
+        assert_eq!(e.details.unwrap()["context_window"].as_u64(), Some(65536));
+        // The shown part ends in "(655": the last ten characters, "36 tokens)", are cut.
+        let tail = "request (69944 tokens) exceeds the available context size (65536 tokens)";
+        let cut = format!("{}{tail}", "x".repeat(1000 + 10 - tail.len()));
+        let e = status_error("Ollama (local)", 400, &serde_json::json!({"error": {"message": cut}}).to_string());
+        assert_eq!(e.details.unwrap()["context_window"].as_u64(), Some(65536), "not the number cut short");
+        let plain = status_error("Ollama (local)", 400, r#"{"error":{"message":"bad"}}"#);
+        assert!(plain.details.unwrap()["context_window"].is_null());
+        assert_eq!(plain.remediation.as_deref(), Some("The request was rejected; see the message."));
+    }
+
+    #[test]
+    fn a_request_the_server_dropped_to_fit_is_a_context_overflow_not_a_server_fault() {
+        // #1245: Ollama's own words when its truncation left a Qwen 3.8 model no user message.
+        let e = status_error("Ollama (local)", 500, r#"{"error":{"message":"no user query found in messages"}}"#);
+        assert_eq!(e.code, ErrorCode::BadSettings);
+        assert!(e.message.contains("no user query found in messages"), "the server's words are kept");
+        let remediation = e.remediation.clone().unwrap();
+        assert!(remediation.contains("OLLAMA_CONTEXT_LENGTH") && !remediation.contains("Try again soon"), "{remediation}");
+        let details = e.details.clone().unwrap();
+        assert_eq!(details["context_overflow"], true);
+        assert!(details["context_window"].is_null(), "the server didn't say its size");
+        assert!(!crate::TurnFailure::from_api(&e).retryable(), "the same request would be refused again");
+        // A window the server names still counts as an overflow, and a plain 500 is still worth retrying.
+        let sized = status_error("Ollama (local)", 500, r#"{"error":{"message":"request (9000 tokens) exceeds the available context size (8192 tokens)"}}"#);
+        assert!(!crate::TurnFailure::from_api(&sized).retryable());
+        let busy = status_error("Ollama (local)", 500, r#"{"error":{"message":"model runner has unexpectedly stopped"}}"#);
+        assert_eq!(busy.details.clone().unwrap()["context_overflow"], false);
+        assert!(crate::TurnFailure::from_api(&busy).retryable());
     }
 
     #[test]
@@ -379,6 +761,8 @@ mod tests {
 
     #[test]
     fn status_errors_are_plain() {
+        let e = status_error("Gemini", 400, r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature"}}]"#);
+        assert_eq!(e.message, "Gemini answered 400: Function call is missing a thought_signature");
         let e = status_error("Anthropic", 401, r#"{"error":{"message":"invalid x-api-key"}}"#);
         assert_eq!(e.code, ErrorCode::NoPermission);
         assert!(e.message.contains("invalid x-api-key"));

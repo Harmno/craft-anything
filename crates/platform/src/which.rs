@@ -1,5 +1,6 @@
 //! Find programs on `PATH` (with `PATHEXT` on Windows). No subprocess is run.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -15,22 +16,36 @@ pub fn which_all(name: &str) -> Vec<PathBuf> {
 
 /// Folders, under the home folder and then system-wide, where coding agents, npm, Homebrew and
 /// other installers put command-line programs. OpenCode's installer uses `~/.opencode/bin`, or
-/// `~/bin` when there is one (#112).
+/// `~/bin` when there is one (#112). Grok Build's installer uses `~/.grok/bin`. Homebrew's rustup
+/// is keg-only: only `rustup` is linked into `/opt/homebrew/bin`, and its `cargo`/`rustc` proxies
+/// stay in the keg's own bin folder, where `rustup default` puts no `~/.cargo/bin` either (#2252).
 #[cfg(unix)]
-const USUAL_HOME_DIRS: &[&str] = &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", "bin"];
-#[cfg(unix)]
-const USUAL_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
-// Claude Code's installer, npm (without a custom prefix), WinGet's portable packages (Claude
-// Code's WinGet install), bun, cargo and Hermes Agent's installer (`%LOCALAPPDATA%\hermes\bin`, #116);
-// PATH may not have them yet in an app started before the install.
-#[cfg(windows)]
 const USUAL_HOME_DIRS: &[&str] =
-    &[r".local\bin", r"AppData\Roaming\npm", r"AppData\Local\Microsoft\WinGet\Links", r".bun\bin", r".cargo\bin", r"AppData\Local\hermes\bin"];
+    &[".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin", ".opencode/bin", ".grok/bin", "bin"];
+#[cfg(unix)]
+const USUAL_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/opt/rustup/bin", "/usr/local/opt/rustup/bin"];
+// Claude Code's installer, npm (without a custom prefix), WinGet's portable packages (Claude
+// Code's WinGet install), bun, cargo, Hermes Agent's installer (`%LOCALAPPDATA%\hermes\bin`, #116),
+// Grok Build (`%USERPROFILE%\.grok\bin`) and the DeepSeek Harness desktop app, whose `dsh.cmd` is
+// on PATH only once its command is turned on (#2348). PATH may not have them yet in an app started
+// before the install.
+#[cfg(windows)]
+const USUAL_HOME_DIRS: &[&str] = &[
+    r".local\bin",
+    r"AppData\Roaming\npm",
+    r"AppData\Local\Microsoft\WinGet\Links",
+    r".bun\bin",
+    r".cargo\bin",
+    r"AppData\Local\hermes\bin",
+    r".grok\bin",
+    r"AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin",
+];
 #[cfg(not(any(unix, windows)))]
 const USUAL_HOME_DIRS: &[&str] = &[];
-// WinGet's portable packages installed for every user (`--scope machine`).
+// WinGet's portable packages installed for every user (`--scope machine`), and Node.js's own
+// installer (npm and node; #2178, where the app's PATH didn't have it although a terminal's did).
 #[cfg(windows)]
-const USUAL_DIRS: &[&str] = &[r"C:\Program Files\WinGet\Links"];
+const USUAL_DIRS: &[&str] = &[r"C:\Program Files\WinGet\Links", r"C:\Program Files\nodejs"];
 #[cfg(not(any(unix, windows)))]
 const USUAL_DIRS: &[&str] = &[];
 const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
@@ -41,7 +56,46 @@ const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 /// may not have added its folder to `PATH` at all.
 pub fn search_path() -> Option<OsString> {
     let local_data = cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten().map(PathBuf::from);
-    with_usual_dirs(std::env::var_os("PATH"), std::env::var_os(HOME_VAR).map(PathBuf::from), local_data)
+    let path = std::env::var_os("PATH");
+    #[cfg(windows)]
+    let path = path.map(|p| expand_vars(&p, |name| std::env::var_os(name)));
+    with_usual_dirs(path, std::env::var_os(HOME_VAR).map(PathBuf::from), local_data)
+}
+
+/// `PATH` with its `%NAME%` references expanded. A PATH saved in the registry as plain text (not
+/// as an expandable string) keeps entries such as `%ProgramFiles%\nodejs` or nvm's
+/// `%NVM_SYMLINK%` as written; a terminal expands them, but a program started from the Start menu
+/// gets them as they are, and finds nothing there (#2178). A name that isn't set, or a lone `%`,
+/// stays as written.
+#[cfg(any(windows, test))]
+fn expand_vars(path: &std::ffi::OsStr, var: impl Fn(&str) -> Option<OsString>) -> OsString {
+    let Some(text) = path.to_str().filter(|t| t.contains('%')) else { return path.to_owned() };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 && !after[..end].contains(';') => {
+                let name = &after[..end];
+                match var(name).and_then(|v| v.into_string().ok()) {
+                    Some(value) => out.push_str(&value),
+                    None => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    OsString::from(out)
 }
 
 /// How to start `program`, and the arguments that go before the caller's. On Windows only `.exe`
@@ -51,27 +105,16 @@ pub fn search_path() -> Option<OsString> {
 /// by its full path.
 #[cfg(windows)]
 pub(crate) fn launch_target(program: &std::ffi::OsStr) -> (OsString, Vec<OsString>) {
-    let Some(found) = which_in(&program.to_string_lossy(), search_path()).into_iter().next() else { return (program.to_owned(), Vec::new()) };
+    let path = search_path();
     // Started by the path it was found at, not by name: a child with a cleared environment, or a
     // lookup that differs from ours, would say "not found" for a program that is there (#152).
-    if !found.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
-        return (found.into_os_string(), Vec::new());
-    }
-    let dir = found.parent().map(Path::to_path_buf).unwrap_or_default();
-    let shim = std::fs::metadata(&found)
-        .ok()
-        .filter(|m| m.len() <= 64 * 1024)
-        .and_then(|_| std::fs::read_to_string(&found).ok())
-        .and_then(|text| parse_npm_shim(&text));
-    match shim {
-        Some((None, target)) if is_executable(&dir.join(&target)) => (dir.join(target).into_os_string(), Vec::new()),
-        Some((Some(interpreter), target)) if dir.join(&target).is_file() => {
-            let local = dir.join(format!("{interpreter}.exe"));
-            match if local.is_file() { Some(local) } else { which_in(&interpreter, search_path()).into_iter().next() } {
-                Some(i) => (i.into_os_string(), vec![dir.join(target).into_os_string()]),
-                None => (found.into_os_string(), Vec::new()),
-            }
-        }
+    let Some(found) = which_in(&program.to_string_lossy(), path.clone()).into_iter().next() else { return (program.to_owned(), Vec::new()) };
+    match read_shim(&found) {
+        Some((dir, None, target)) if is_executable(&dir.join(&target)) => (dir.join(target).into_os_string(), Vec::new()),
+        Some((dir, Some(interpreter), target)) if dir.join(&target).is_file() => match find_interpreter(&dir, &interpreter, path) {
+            Some(i) => (i.into_os_string(), vec![dir.join(target).into_os_string()]),
+            None => (found.into_os_string(), Vec::new()),
+        },
         _ => (found.into_os_string(), Vec::new()),
     }
 }
@@ -81,10 +124,54 @@ pub(crate) fn launch_target(program: &std::ffi::OsStr) -> (OsString, Vec<OsStrin
     (program.to_owned(), Vec::new())
 }
 
+/// The interpreter (`node`) an npm shim needs when it can't be found: then [`launch_target`] can
+/// only start the `.cmd` itself, which can't take an argument with a line break.
+#[cfg(windows)]
+pub(crate) fn shim_missing_interpreter(program: &std::ffi::OsStr) -> Option<String> {
+    let path = search_path();
+    let found = which_in(&program.to_string_lossy(), path.clone()).into_iter().next()?;
+    missing_interpreter_in(&found, path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn shim_missing_interpreter(_program: &std::ffi::OsStr) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn missing_interpreter_in(shim: &Path, path: Option<OsString>) -> Option<String> {
+    let (dir, interpreter, target) = read_shim(shim)?;
+    let interpreter = interpreter?;
+    (dir.join(&target).is_file() && find_interpreter(&dir, &interpreter, path).is_none()).then_some(interpreter)
+}
+
+/// A `.cmd`/`.bat` npm shim's folder, interpreter and target (see [`parse_npm_shim`]).
+#[cfg(windows)]
+fn read_shim(found: &Path) -> Option<(PathBuf, Option<String>, String)> {
+    if !found.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) {
+        return None;
+    }
+    let dir = found.parent().map(Path::to_path_buf).unwrap_or_default();
+    let text = std::fs::metadata(found).ok().filter(|m| m.len() <= 64 * 1024).and_then(|_| std::fs::read_to_string(found).ok())?;
+    let (interpreter, target) = parse_npm_shim(&text)?;
+    Some((dir, interpreter, target))
+}
+
+/// The shim's interpreter: `node.exe` beside it, as npm's shim prefers, else on `path`.
+#[cfg(windows)]
+fn find_interpreter(dir: &Path, interpreter: &str, path: Option<OsString>) -> Option<PathBuf> {
+    let local = dir.join(format!("{interpreter}.exe"));
+    if local.is_file() { Some(local) } else { which_in(interpreter, path).into_iter().next() }
+}
+
 /// What an npm (or pnpm) `.cmd` shim runs: its interpreter (`node`; none when the target is an
-/// `.exe`) and the target, relative to the shim's folder.
+/// `.exe`) and the target, relative to the shim's folder. A `.cmd` that only runs one `.exe` by its
+/// full path (see [`exe_wrapper_target`]) gives that path, with no interpreter.
 #[cfg(any(windows, test))]
 fn parse_npm_shim(text: &str) -> Option<(Option<String>, String)> {
+    if let Some(exe) = exe_wrapper_target(text) {
+        return Some((None, exe));
+    }
     let run = text.lines().find(|l| l.contains("%*"))?;
     let quoted: Vec<&str> = run.split('"').skip(1).step_by(2).collect();
     let target = quoted.iter().rev().find_map(|q| q.strip_prefix(r"%dp0%\").or_else(|| q.strip_prefix(r"%~dp0\")))?;
@@ -101,26 +188,69 @@ fn parse_npm_shim(text: &str) -> Option<(Option<String>, String)> {
     Some((Some(interpreter.to_string()), target.to_string()))
 }
 
+/// The `.exe` a `.cmd` wrapper starts when that is all it does: `"C:\…\codex.exe" %*`, written by
+/// hand or by another tool, with only `@echo off`, comments and blank lines besides. Through
+/// `cmd.exe` an argument with a line break is refused ("batch file arguments are invalid", #1237),
+/// `%` is expanded and the line stops at 8191 characters, so starting the `.exe` is better and the
+/// same. Anything more in the file (a `set`, arguments before `%*`, a `%` in the path) and the
+/// wrapper is run as it is.
+#[cfg(any(windows, test))]
+fn exe_wrapper_target(text: &str) -> Option<String> {
+    let mut target = None;
+    for line in text.lines().map(str::trim) {
+        let lower = line.to_ascii_lowercase();
+        let lower = lower.strip_prefix('@').unwrap_or(&lower);
+        if line.is_empty() || lower == "echo off" || lower == "rem" || lower.starts_with("rem ") || lower.starts_with("::") {
+            continue;
+        }
+        let (path, rest) = line.strip_prefix('@').unwrap_or(line).strip_prefix('"')?.split_once('"')?;
+        let drive = path.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && path.get(1..3) == Some(":\\");
+        let full = drive || path.starts_with(r"\\");
+        if target.is_some() || rest.trim() != "%*" || !full || path.contains('%') || !path.to_ascii_lowercase().ends_with(".exe") {
+            return None;
+        }
+        target = Some(path.to_string());
+    }
+    target
+}
+
 /// The `bin` folders of the Node versions nvm installed, newest first: npm puts the agents it
 /// installs there, and only a shell that loaded nvm has them on `PATH` (#112).
 #[cfg(unix)]
 fn nvm_bins(home: &Path) -> Vec<PathBuf> {
-    let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) else { return Vec::new() };
+    newest_versions(&home.join(".nvm/versions/node")).into_iter().map(|v| v.join("bin")).collect()
+}
+
+/// nvm for Windows' version folders (`node.exe` and the agents npm installed with it), newest
+/// first. `PATH` reaches them only through the link `nvm use` makes (`C:\Program Files\nodejs`),
+/// which is gone when no version is in use; npm shims then had no Node and failed with "batch file
+/// arguments are invalid".
+#[cfg(windows)]
+fn nvm_bins(home: &Path) -> Vec<PathBuf> {
+    let root = std::env::var_os("NVM_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(r"AppData\Roaming\nvm"));
+    newest_versions(&root)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn nvm_bins(_home: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The `v<number>…` folders in `root`, newest version first, at most eight.
+#[cfg(any(unix, windows))]
+fn newest_versions(root: &Path) -> Vec<PathBuf> {
+    let Ok(versions) = std::fs::read_dir(root) else { return Vec::new() };
     let mut found: Vec<(Vec<u64>, PathBuf)> = versions
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let version = name.trim_start_matches('v').split('.').map(|n| n.parse().unwrap_or(0)).collect();
-            Some((version, e.path().join("bin")))
+            let number = name.strip_prefix('v').filter(|n| n.starts_with(|c: char| c.is_ascii_digit()))?;
+            let path = e.path();
+            path.is_dir().then(|| (number.split('.').map(|n| n.parse().unwrap_or(0)).collect(), path))
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().map(|(_, bin)| bin).take(8).collect()
-}
-
-#[cfg(not(unix))]
-fn nvm_bins(_home: &Path) -> Vec<PathBuf> {
-    Vec::new()
+    found.into_iter().map(|(_, dir)| dir).take(8).collect()
 }
 
 /// Where npm puts what it installs globally when the person moved its prefix
@@ -170,6 +300,22 @@ fn with_usual_dirs(path: Option<OsString>, home: Option<PathBuf>, local_data: Op
 
 /// Like [`which_all`] with an explicit search path.
 pub fn which_in(name: &str, path: Option<OsString>) -> Vec<PathBuf> {
+    find_in(name, path, None)
+}
+
+/// [`which_in`] for a scan of many names over one search path. `lookup` lists each folder once, and a
+/// file that its folder's listing doesn't show is not checked. Every file that is shown is checked the
+/// way [`which_in`] checks it, so the answer is the same. One scan, one `Lookup`: it keeps what it
+/// listed, so a file made after its folder was listed isn't seen by that `Lookup`.
+pub fn which_in_scan(name: &str, lookup: &mut Lookup) -> Vec<PathBuf> {
+    let path = lookup.path.clone();
+    find_in(name, path, Some(&mut lookup.index))
+}
+
+/// The one lookup behind [`which_in`] and [`which_in_scan`] (so their rules can't drift apart).
+/// `index` may only rule a candidate out; whether a file is a match is still decided by
+/// `is_executable`.
+fn find_in(name: &str, path: Option<OsString>, mut index: Option<&mut DirIndex>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if name.is_empty() {
         return out;
@@ -190,6 +336,11 @@ pub fn which_in(name: &str, path: Option<OsString>) -> Vec<PathBuf> {
             continue;
         }
         for c in candidates(&dir.join(name)) {
+            if let Some(i) = index.as_deref_mut()
+                && i.rules_out(&dir, &c)
+            {
+                continue;
+            }
             if is_executable(&c) && !out.contains(&c) {
                 out.push(c);
                 break;
@@ -197,6 +348,130 @@ pub fn which_in(name: &str, path: Option<OsString>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The most entries read from one folder when it is listed for a [`Lookup`]. It counts reads, not
+/// time. `system32` on Windows holds about 4,800.
+const DIR_INDEX_MAX_ENTRIES: usize = 50_000;
+
+/// What a folder holds, as far as a lookup can use it to skip a check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Listing {
+    /// Every name in the folder, ASCII lower-cased.
+    Names(HashSet<String>),
+    /// There is no such folder, so no file is in it.
+    Missing,
+    /// Can't say, so each candidate is checked: the folder couldn't be listed, an entry in it couldn't
+    /// be read, it holds more than [`DIR_INDEX_MAX_ENTRIES`], or a name in it isn't ASCII (some disks
+    /// fold such letters to ASCII ones, so a file could match a name its listing doesn't show: APFS
+    /// reads U+017F as `s` and the Kelvin sign as `k`).
+    Unknown,
+}
+
+impl Listing {
+    /// A listing from the names `entries` yields. It reads at most `cap` entries and one more, which
+    /// says that there are more, so a huge folder is never read to its end.
+    fn from_entries(entries: impl IntoIterator<Item = std::io::Result<OsString>>, cap: usize) -> Self {
+        let mut names = HashSet::new();
+        let mut read = 0usize;
+        for entry in entries {
+            if read >= cap {
+                return Self::Unknown;
+            }
+            read = read.saturating_add(1);
+            let Ok(name) = entry else { return Self::Unknown };
+            let Some(name) = name.to_str().filter(|n| n.is_ascii()) else { return Self::Unknown };
+            names.insert(name.to_ascii_lowercase());
+        }
+        Self::Names(names)
+    }
+
+    fn of_folder(dir: &Path, cap: usize) -> Self {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => Self::from_entries(entries.map(|e| e.map(|e| e.file_name())), cap),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Unknown,
+        }
+    }
+}
+
+/// The folders of one search path, listed the first time a lookup needs them.
+#[derive(Debug)]
+struct DirIndex {
+    cap: usize,
+    listed: HashMap<PathBuf, Listing>,
+    /// How many folders were listed (what a test counts, to see the work not grow with the names).
+    #[cfg(test)]
+    lists: usize,
+}
+
+impl DirIndex {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            listed: HashMap::new(),
+            #[cfg(test)]
+            lists: 0,
+        }
+    }
+
+    fn listing(&mut self, dir: &Path) -> &Listing {
+        let cap = self.cap;
+        #[cfg(test)]
+        let lists = &mut self.lists;
+        self.listed.entry(dir.to_path_buf()).or_insert_with(|| {
+            #[cfg(test)]
+            {
+                *lists += 1;
+            }
+            Listing::of_folder(dir, cap)
+        })
+    }
+
+    /// True when `candidate` can't be a file in `dir`: its folder is missing, or lists no file of
+    /// that name. False whenever that isn't certain (a name that isn't plain ASCII, a folder that
+    /// couldn't be listed), and the file is then checked.
+    fn rules_out(&mut self, dir: &Path, candidate: &Path) -> bool {
+        let Some(name) = candidate.file_name().and_then(|n| n.to_str()).filter(|n| listable_name(n)) else { return false };
+        match self.listing(dir) {
+            Listing::Missing => true,
+            Listing::Names(names) => !names.contains(&name.to_ascii_lowercase()),
+            Listing::Unknown => false,
+        }
+    }
+}
+
+/// A file name the listing can speak for: letters, digits, `-`, `_` and `.` only (so plain ASCII, no
+/// space), and no trailing dot (Windows drops trailing dots and spaces when it opens a path, so such a
+/// name isn't the one that would be found).
+fn listable_name(name: &str) -> bool {
+    !name.is_empty() && !name.ends_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// A search path and what its folders hold, for [`which_in_scan`]. Make one per scan.
+#[derive(Debug)]
+pub struct Lookup {
+    path: Option<OsString>,
+    index: DirIndex,
+}
+
+impl Lookup {
+    /// A lookup over `path` (as [`which_in`] takes it), with no folder listed yet.
+    pub fn new(path: Option<OsString>) -> Self {
+        Self { path, index: DirIndex::new(DIR_INDEX_MAX_ENTRIES) }
+    }
+
+    /// What `dir` held when it was first needed (listing it now if it wasn't).
+    #[cfg(test)]
+    fn listing(&mut self, dir: &Path) -> &Listing {
+        self.index.listing(dir)
+    }
+
+    /// How many folders this lookup has listed.
+    #[cfg(test)]
+    fn lists(&self) -> usize {
+        self.index.lists
+    }
 }
 
 /// File name of the command-line binary (`craft-anything-cli`, plus `.exe` on Windows).
@@ -207,11 +482,16 @@ pub fn cli_file_name() -> String {
 /// Absolute path of the installed `craft-anything-cli`: this executable when it is the CLI, else
 /// a sibling of this executable (the desktop app ships next to it), else the first one on `PATH`.
 pub fn self_cli_path() -> Option<PathBuf> {
+    // The prefix is dropped from the path found, not from this executable's: a sibling is longer,
+    // and only its own length says whether it still fits without the prefix.
+    find_cli().map(plain)
+}
+
+fn find_cli() -> Option<PathBuf> {
     let name = cli_file_name();
-    let exe = std::env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p));
-    if let Some(exe) = &exe {
+    if let Some(exe) = std::env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p)) {
         if exe.file_name().is_some_and(|n| n == name.as_str()) {
-            return Some(exe.clone());
+            return Some(exe);
         }
         if let Some(dir) = exe.parent() {
             let sib = dir.join(&name);
@@ -224,9 +504,61 @@ pub fn self_cli_path() -> Option<PathBuf> {
             {
                 return Some(up);
             }
+            if let Some(profile) = new_layout_profile_dir(dir).map(|d| d.join(&name))
+                && is_executable(&profile)
+            {
+                return Some(profile);
+            }
         }
     }
     which("craft-anything-cli")
+}
+
+/// `target/<profile>` for a test binary in Cargo's newer build-dir layout (Rust 1.100), which puts
+/// it in `target/<profile>/build/<package>/<hash>/out` while the CLI is still built into
+/// `target/<profile>`. Without this, every test that starts the helper found none.
+fn new_layout_profile_dir(dir: &Path) -> Option<&Path> {
+    let build = dir.ancestors().nth(3)?;
+    (dir.file_name().is_some_and(|n| n == "out") && build.file_name().is_some_and(|n| n == "build")).then_some(build.parent()).flatten()
+}
+
+/// `path` without the `\\?\` prefix `canonicalize` adds on Windows, so clients that can't start
+/// a program from the extended-length form (Hermes, #1167) get a path they can. Elsewhere, and
+/// whenever the plain form could name another file (see [`plain_form`]), the path is unchanged.
+fn plain(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    path.to_str().and_then(plain_form).map_or(path, PathBuf::from)
+}
+
+/// The plain form of an extended-length path: `\\?\C:\x` is `C:\x` and `\\?\UNC\server\share\x`
+/// is `\\server\share\x`. `None` (keep the prefix) for any other text, or when dropping it would
+/// change what the path names: it is 260 characters or longer (MAX_PATH), or a component ends
+/// with a dot or space, is `.` or `..`, holds a `/`, `?` or `:`, or is a device name (`CON`,
+/// `NUL`, `CONOUT$`, `COM0`, `LPT²`…), all of which only the prefixed form keeps literally.
+fn plain_form(path: &str) -> Option<String> {
+    let (plain, rest) = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        (format!(r"\\{rest}"), rest)
+    } else {
+        let rest = path.strip_prefix(r"\\?\")?;
+        let b = rest.as_bytes();
+        let drive = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':') && b.get(2) == Some(&b'\\');
+        if !drive {
+            return None;
+        }
+        (rest.to_string(), rest.get(3..)?)
+    };
+    let device = |c: &str| {
+        let stem = c.split('.').next().unwrap_or(c).trim_end().to_ascii_uppercase();
+        let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
+    };
+    let odd = |c: &str| c.is_empty() || c == "." || c == ".." || c.ends_with('.') || c.ends_with(' ') || c.contains(['/', '?', ':']) || device(c);
+    if rest.is_empty() || rest.split('\\').any(odd) || plain.encode_utf16().count() >= 260 {
+        return None;
+    }
+    Some(plain)
 }
 
 #[cfg(windows)]
@@ -268,12 +600,126 @@ fn is_executable(p: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// Rust 1.100's Cargo runs a test binary from target/<profile>/build/<package>/<hash>/out, so
+    /// the CLI one level up wasn't there any more and every test that starts the helper failed.
+    #[test]
+    fn the_cli_is_found_from_cargos_newer_test_binary_folder() {
+        let out = Path::new("/w/target/debug/build/craft-anything-ai/8138ba20ac4e84fe/out");
+        assert_eq!(new_layout_profile_dir(out), Some(Path::new("/w/target/debug")));
+        for other in ["/w/target/debug/deps", "/w/target/debug/build/ring/9ac8/out/x", "/w/target/debug/elsewhere/p/h/out", "/opt/app", "/out"] {
+            assert_eq!(new_layout_profile_dir(Path::new(other)), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn plain_form_drops_the_extended_length_prefix_only_when_it_names_the_same_file() {
+        assert_eq!(plain_form(r"\\?\C:\Apps\craft-anything-cli.exe").as_deref(), Some(r"C:\Apps\craft-anything-cli.exe"));
+        assert_eq!(plain_form(r"\\?\UNC\server\share\bin\cli.exe").as_deref(), Some(r"\\server\share\bin\cli.exe"));
+        // Not extended-length, or not a drive or UNC path behind the prefix: left alone.
+        for p in [
+            r"C:\Apps\cli.exe",
+            r"\\server\share\cli.exe",
+            "/opt/bin/cli",
+            r"\\.\pipe\x",
+            r"\\?\Volume{1234}\x.exe",
+            "",
+            r"\\?\",
+            r"\\?\C:",
+            r"\\?\C:\",
+            r"\\?\UNC\",
+        ] {
+            assert_eq!(plain_form(p), None, "{p}");
+        }
+        // Components only the prefixed form keeps literally.
+        for p in [
+            r"\\?\C:\Tools.\cli.exe",
+            r"\\?\C:\Tools \cli.exe",
+            r"\\?\C:\a\..\cli.exe",
+            r"\\?\C:\a\.\cli.exe",
+            r"\\?\C:\a\\cli.exe",
+            r"\\?\C:\a/b\cli.exe",
+            r"\\?\C:\NUL\cli.exe",
+            r"\\?\C:\x\con.txt",
+            r"\\?\C:\x\COM1",
+            r"\\?\C:\x\lpt9.exe",
+            r"\\?\UNC\srv\share\aux",
+            r"\\?\C:\x\COM¹",
+            r"\\?\C:\x\lpt³.txt",
+            r"\\?\C:\x\CONOUT$",
+            r"\\?\C:\x\conin$.log",
+            r"\\?\UNC\?\C:\x.exe",
+            r"\\?\C:\a?b\x.exe",
+            r"\\?\C:\x\LPT0",
+            r"\\?\C:\x\com0.exe",
+            r"\\?\C:\x\NUL:s",
+            r"\\?\C:\x\cli.exe:stream",
+        ] {
+            assert_eq!(plain_form(p), None, "{p}");
+        }
+        assert_eq!(plain_form(r"\\?\C:\x\COM10\console.exe").as_deref(), Some(r"C:\x\COM10\console.exe"));
+        // Long paths need the prefix (MAX_PATH is 260 with its terminator).
+        let at = |n: usize| format!(r"\\?\C:\{}", "a".repeat(n - 3));
+        assert_eq!(plain_form(&at(259)).map(|p| p.len()), Some(259));
+        assert_eq!(plain_form(&at(260)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn this_executable_comes_back_plain_and_still_names_itself() {
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(exe.to_string_lossy().starts_with(r"\\?\"), "canonicalize adds the prefix: {exe:?}");
+        let p = plain(exe.clone());
+        if exe.to_str().and_then(plain_form).is_none() {
+            assert_eq!(p, exe, "a checkout only the prefixed form names keeps it");
+            return;
+        }
+        assert!(!p.to_string_lossy().starts_with(r"\\?\"), "{p:?}");
+        assert!(p.is_file() && std::fs::canonicalize(&p).unwrap() == exe, "{p:?}");
+    }
+
+    /// #1167: what setup registers is the plain path whenever that names the same file.
+    #[cfg(windows)]
+    #[test]
+    fn self_cli_path_is_plain_when_it_can_be() {
+        let Some(p) = self_cli_path() else { return };
+        let canon = std::fs::canonicalize(&p).unwrap();
+        if canon.to_str().and_then(plain_form).is_some() {
+            assert!(!p.to_string_lossy().starts_with(r"\\?\"), "{p:?}");
+        }
+    }
+
     #[test]
     fn finds_sh_and_misses_nonsense() {
         #[cfg(unix)]
         assert!(which("sh").is_some());
         assert!(which("definitely-not-a-program-xyz").is_none());
         assert!(which("").is_none());
+    }
+
+    /// #2178: `%NAME%` entries in PATH are expanded, as a terminal would, so a program behind one
+    /// (Node.js under `%ProgramFiles%`, nvm's `%NVM_SYMLINK%`) is found.
+    #[test]
+    fn path_entries_with_variables_are_expanded() {
+        let var = |name: &str| match name {
+            "ProgramFiles" => Some(OsString::from(r"C:\Program Files")),
+            "NVM_SYMLINK" => Some(OsString::from(r"C:\nvm4w\nodejs")),
+            _ => None,
+        };
+        let expand = |p: &str| expand_vars(std::ffi::OsStr::new(p), var).into_string().unwrap();
+        assert_eq!(expand(r"C:\Windows;%ProgramFiles%\nodejs;%NVM_SYMLINK%"), r"C:\Windows;C:\Program Files\nodejs;C:\nvm4w\nodejs");
+        assert_eq!(expand(r"%UNSET%\bin;C:\x"), r"%UNSET%\bin;C:\x", "a name that isn't set stays as written");
+        assert_eq!(expand(r"C:\100%;D:\tools%;%ProgramFiles%"), r"C:\100%;D:\tools%;C:\Program Files", "a % that opens no name stays");
+        assert_eq!(expand(r"C:\Windows"), r"C:\Windows");
+        assert_eq!(expand(""), "");
+    }
+
+    /// #2178: on Windows, Node.js's own install folder is searched after PATH, so npm is found by
+    /// an app whose PATH doesn't name it.
+    #[cfg(windows)]
+    #[test]
+    fn nodes_install_folder_is_searched() {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, None, None).unwrap()).collect();
+        assert!(dirs.contains(&PathBuf::from(r"C:\Program Files\nodejs")), "{dirs:?}");
     }
 
     #[cfg(unix)]
@@ -287,6 +733,9 @@ mod tests {
         let npm = usize::from(npm_global_bin(&home).is_some());
         assert_eq!(dirs.len(), 1 + USUAL_HOME_DIRS.len() + USUAL_DIRS.len() + npm, "nothing twice");
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        // #2252: rustup's keg bin folder too, so a short PATH still finds it.
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/opt/rustup/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/opt/rustup/bin")));
         // No PATH and no home folder: the system-wide folders still.
         assert_eq!(with_usual_dirs(None, None, None), std::env::join_paths(USUAL_DIRS).ok());
     }
@@ -304,9 +753,25 @@ mod tests {
         assert_eq!(bins, [node.join("v20.10.0/bin"), node.join("v18.19.1/bin"), node.join("v9.11.2/bin")]);
         let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(None, Some(home.path().to_path_buf()), None).unwrap()).collect();
         assert!(dirs.contains(&home.path().join(".opencode/bin")));
+        assert!(dirs.contains(&home.path().join(".grok/bin")));
         let at = |p: &Path| dirs.iter().position(|d| d == p).unwrap();
         assert!(at(&home.path().join(".cargo/bin")) < at(&bins[0]) && at(&bins[2]) < at(Path::new("/usr/local/bin")));
         assert!(nvm_bins(Path::new("/nowhere")).is_empty());
+    }
+
+    /// Grok Build installs `grok` in `~/.grok/bin`, which a Dock-launched app does not have on PATH.
+    #[cfg(unix)]
+    #[test]
+    fn grok_in_its_home_bin_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bin = home.join(".grok/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("grok");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(which_in("grok", with_usual_dirs(None, Some(home), None)).as_slice(), std::slice::from_ref(&program));
     }
 
     /// #116: Hermes Agent's Windows installer puts `hermes.exe` in `%LOCALAPPDATA%\hermes\bin` and
@@ -402,13 +867,16 @@ mod tests {
         let dirs: Vec<PathBuf> = std::env::split_paths(&with_usual_dirs(Some(path), Some(home.clone()), None).unwrap()).collect();
         assert_eq!(dirs[..3], [PathBuf::from(r"C:\Windows"), home.join(r".local\bin"), home.join(r"AppData\Roaming\npm")]);
         // PATH's two less `.local\bin`, which is a usual one too; Antigravity's two folders (plus
-        // npm's prefix where the environment sets one).
+        // npm's prefix where the environment sets one, and nvm for Windows' versions where
+        // `NVM_HOME` names them).
         let npm = usize::from(npm_global_bin(&home).is_some());
-        assert_eq!(dirs.len(), 1 + USUAL_HOME_DIRS.len() + 2 + USUAL_DIRS.len() + npm, "nothing twice");
+        let nvm = nvm_bins(&home).len();
+        assert_eq!(dirs.len(), 1 + USUAL_HOME_DIRS.len() + 2 + USUAL_DIRS.len() + npm + nvm, "nothing twice");
         assert!(dirs.contains(&home.join("AppData").join("Local").join("agy").join("bin")));
         assert!(dirs.contains(&home.join("AppData").join("Local").join("Antigravity")));
         // Each way Claude Code installs on Windows: native, npm, WinGet (per user and machine-wide).
         assert!(dirs.contains(&home.join(r"AppData\Local\Microsoft\WinGet\Links")));
+        assert!(dirs.contains(&home.join(r".grok\bin")));
         assert!(dirs.contains(&PathBuf::from(r"C:\Program Files\WinGet\Links")));
     }
 
@@ -428,6 +896,45 @@ mod tests {
         assert_eq!(parse_npm_shim("@echo off\r\necho hi\r\n"), None);
     }
 
+    /// #1237: a hand-written `codex.cmd` that runs Codex's own `codex.exe` by its full path.
+    const EXE_WRAPPER: &str = "@echo off\r\nrem Points \"codex\" at the real binary.\r\n:: and a second comment\r\n\r\n\"C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.exe\" %*\r\n";
+
+    #[test]
+    fn a_cmd_that_only_runs_an_exe_names_it() {
+        let exe = r"C:\npm\node_modules\@openai\codex\bin\codex.exe";
+        assert_eq!(exe_wrapper_target(EXE_WRAPPER).as_deref(), Some(exe));
+        assert_eq!(parse_npm_shim(EXE_WRAPPER), Some((None, exe.into())));
+        assert_eq!(exe_wrapper_target("@\"\\\\server\\share\\tool.EXE\"   %*\n").as_deref(), Some(r"\\server\share\tool.EXE"), "a UNC path, and @ before it");
+        // Anything more and the wrapper is run as it is, so nothing it does is lost.
+        for (text, why) in [
+            ("@echo off\nset CODEX_HOME=C:\\x\n\"C:\\x\\codex.exe\" %*\n", "it sets something first"),
+            ("@echo off\n\"C:\\x\\codex.exe\" --profile work %*\n", "arguments before %*"),
+            ("@echo off\n\"C:\\x\\codex.exe\" %* --extra\n", "arguments after %*"),
+            ("@echo off\n\"C:\\x\\codex.exe\"\n", "it drops the arguments"),
+            ("@echo off\n\"%LOCALAPPDATA%\\x\\codex.exe\" %*\n", "a % in the path"),
+            ("@echo off\n\"x\\codex.exe\" %*\n", "a relative path"),
+            ("@echo off\n\"C:\\x\\codex.cmd\" %*\n", "not an .exe"),
+            ("@echo off\n\"C:\\x\\a.exe\" %*\n\"C:\\x\\b.exe\" %*\n", "two programs"),
+            ("@echo off\nrem nothing here\n", "nothing runs"),
+        ] {
+            assert_eq!(exe_wrapper_target(text), None, "{why}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_that_only_runs_an_exe_starts_the_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let exe = bin.path().join("codex.exe");
+        let wrapper = |exe: &Path| format!("@echo off\r\nrem a wrapper\r\n\"{}\" %*\r\n", exe.display());
+        std::fs::write(dir.path().join("codex.cmd"), wrapper(&exe)).unwrap();
+        // The .exe isn't there: the wrapper itself, as before.
+        assert_eq!(launch_target(dir.path().join("codex").as_os_str()), (dir.path().join("codex.cmd").into_os_string(), Vec::new()));
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(launch_target(dir.path().join("codex").as_os_str()), (exe.into_os_string(), Vec::new()));
+    }
+
     #[cfg(windows)]
     #[test]
     fn npm_shims_start_their_script_with_node() {
@@ -444,6 +951,45 @@ mod tests {
         assert_eq!(launch_target(dir.path().join("gemini").as_os_str()), (dir.path().join("node.exe").into_os_string(), vec![script.into_os_string()]));
         // An .exe is started by the path it was found at.
         assert_eq!(launch_target(dir.path().join("node").as_os_str()), (dir.path().join("node.exe").into_os_string(), Vec::new()));
+    }
+
+    /// nvm for Windows keeps each version's `node.exe` in `v<version>` beside its own files.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn node_versions_are_listed_newest_first_without_other_files() {
+        let root = tempfile::tempdir().unwrap();
+        for v in ["v18.17.0", "v22.22.1", "v20.18.0", "v20.20.1", "temp", "vendor"] {
+            std::fs::create_dir_all(root.path().join(v)).unwrap();
+        }
+        for f in ["elevate.cmd", "nvm.exe", "settings.txt", "v9.0.0"] {
+            std::fs::write(root.path().join(f), "").unwrap();
+        }
+        let names: Vec<String> = newest_versions(root.path()).iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["v22.22.1", "v20.20.1", "v20.18.0", "v18.17.0"]);
+        assert!(newest_versions(&root.path().join("missing")).is_empty());
+    }
+
+    /// An npm shim with its script but no Node anywhere: the interpreter is named, so the error can
+    /// say what's missing instead of "batch file arguments are invalid".
+    #[cfg(windows)]
+    #[test]
+    fn a_shim_without_node_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("claude.cmd");
+        std::fs::write(&shim, NPM_SHIM).unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let path = || Some(empty.path().as_os_str().to_owned());
+        assert_eq!(missing_interpreter_in(&shim, path()), None, "no script: not a shim we can run anyway");
+        let script = dir.path().join(r"node_modules\@google\gemini-cli\dist\index.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "").unwrap();
+        assert_eq!(missing_interpreter_in(&shim, path()), Some("node".into()));
+        std::fs::write(empty.path().join("node.exe"), "").unwrap();
+        assert_eq!(missing_interpreter_in(&shim, path()), None, "Node on the search path");
+        std::fs::remove_file(empty.path().join("node.exe")).unwrap();
+        std::fs::write(dir.path().join("node.exe"), "").unwrap();
+        assert_eq!(missing_interpreter_in(&shim, path()), None, "Node beside the shim");
+        assert_eq!(missing_interpreter_in(&dir.path().join("node.exe"), path()), None, "not a shim");
     }
 
     /// A prompt with line breaks and quotes reaches the agent whole (needs Node; skipped without).
@@ -491,5 +1037,147 @@ mod tests {
         assert!(which_in("tool", Some(dir.path().as_os_str().to_owned())).is_empty());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(which_in("tool", Some(dir.path().as_os_str().to_owned())), vec![p]);
+    }
+
+    /// A program file in `dir` that `which_in` accepts on this system (an execute bit on Unix).
+    fn program(dir: &Path, file: &str) -> PathBuf {
+        let p = dir.join(file);
+        std::fs::write(&p, "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    fn joined(dirs: &[&Path]) -> Option<OsString> {
+        std::env::join_paths(dirs).ok()
+    }
+
+    /// Every file of `name` that `which_in` finds, `which_in_scan` finds too, and the same ones in
+    /// the same order, for names that are there and names that aren't, on one `Lookup` (so a bug
+    /// in what it keeps between names shows).
+    fn assert_same(path: Option<OsString>, names: &[&str]) {
+        let mut lookup = Lookup::new(path.clone());
+        for name in names {
+            assert_eq!(which_in_scan(name, &mut lookup), which_in(name, path.clone()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_listing_reads_at_most_its_limit_and_one_more() {
+        let reads = std::cell::Cell::new(0usize);
+        let many = std::iter::repeat_with(|| {
+            reads.set(reads.get() + 1);
+            Ok(OsString::from("f"))
+        });
+        assert_eq!(Listing::from_entries(many, 5), Listing::Unknown);
+        assert_eq!(reads.get(), 6, "five, and the one that says there are more");
+        // Exactly the limit is a whole listing.
+        let five = (0..5).map(|i| Ok(OsString::from(format!("f{i}"))));
+        assert!(matches!(Listing::from_entries(five, 5), Listing::Names(n) if n.len() == 5));
+    }
+
+    #[test]
+    fn a_scan_finds_what_which_in_finds() {
+        let (a, b, c) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let exe = std::env::consts::EXE_SUFFIX;
+        // The name in two folders, the same name in another case in a third (each case in a folder of its
+        // own: some disks ignore case), a similar name, a file that is not executable (the index must not
+        // decide that; on Unix it is not a match) and a folder with a space in its path.
+        program(a.path(), &format!("tool{exe}"));
+        program(b.path(), &format!("tool{exe}"));
+        program(c.path(), &format!("Tool{exe}"));
+        program(a.path(), &format!("tool2{exe}"));
+        std::fs::write(a.path().join(format!("noexec{exe}")), "x").unwrap();
+        let spaced = c.path().join("a folder");
+        std::fs::create_dir(&spaced).unwrap();
+        program(&spaced, &format!("tool{exe}"));
+        let missing = a.path().join("nothing here");
+        let names = ["tool", "Tool", "TOOL", "tool2", "noexec", "absent", "tool.", "my tool", ""];
+        let dirs = [a.path(), b.path(), c.path(), &spaced, &missing];
+        assert_same(joined(&dirs), &names);
+        let reversed: Vec<&Path> = dirs.iter().rev().copied().collect();
+        assert_same(joined(&reversed), &names);
+        assert_same(None, &names);
+        assert_same(joined(&[Path::new("")]), &names);
+    }
+
+    /// A listing and a candidate match in any letter case: a disk that ignores case can hold `Tool.CMD`
+    /// where PATHEXT asks for `tool.cmd`. This runs on every system (the Windows test does not run on CI).
+    #[test]
+    fn a_listing_and_a_candidate_match_in_any_letter_case() {
+        let dir = Path::new("d");
+        let mut index = DirIndex::new(10);
+        index.listed.insert(dir.to_path_buf(), Listing::from_entries([Ok(OsString::from("Tool.CMD"))], 10));
+        assert!(!index.rules_out(dir, &dir.join("tool.cmd")), "listed in capitals, asked in lower case");
+        assert!(!index.rules_out(dir, &dir.join("TOOL.cmd")), "asked in capitals");
+        assert!(index.rules_out(dir, &dir.join("other.cmd")), "a name that isn't there is ruled out");
+    }
+
+    #[test]
+    fn a_folder_with_a_non_ascii_name_is_still_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = program(dir.path(), &format!("tool{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(dir.path().join("t\u{f6}\u{f6}l.txt"), "x").unwrap();
+        let mut lookup = Lookup::new(joined(&[dir.path()]));
+        assert_eq!(*lookup.listing(dir.path()), Listing::Unknown);
+        assert_eq!(which_in_scan("tool", &mut lookup), vec![p]);
+    }
+
+    #[test]
+    fn a_folder_over_the_limit_is_still_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::consts::EXE_SUFFIX;
+        let p = program(dir.path(), &format!("tool{exe}"));
+        for i in 0..3 {
+            std::fs::write(dir.path().join(format!("other{i}")), "x").unwrap();
+        }
+        let mut lookup = Lookup { path: joined(&[dir.path()]), index: DirIndex::new(2) };
+        assert_eq!(which_in_scan("tool", &mut lookup), vec![p]);
+        assert_eq!(*lookup.listing(dir.path()), Listing::Unknown);
+    }
+
+    /// The regression: the work of a scan grows with the folders, not with the names asked for. One
+    /// folder among many holds the program; each folder is listed once for all fourteen names.
+    #[test]
+    fn a_scan_lists_each_folder_once_however_many_names_it_asks_for() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = std::env::consts::EXE_SUFFIX;
+        let names: Vec<String> = (0..14).map(|i| format!("agent{i}")).collect();
+        for folders in [10usize, 80] {
+            let dirs: Vec<PathBuf> = (0..folders).map(|i| root.path().join(format!("d{folders}-{i}"))).collect();
+            for d in &dirs {
+                std::fs::create_dir(d).unwrap();
+            }
+            let last = dirs.last().unwrap().clone();
+            let p = program(&last, &format!("agent0{exe}"));
+            let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+            let mut lookup = Lookup::new(joined(&refs));
+            let found: Vec<Vec<PathBuf>> = names.iter().map(|n| which_in_scan(n, &mut lookup)).collect();
+            assert_eq!(found[0], vec![p], "the program in the last of {folders} folders");
+            assert!(found[1..].iter().all(Vec::is_empty));
+            assert_eq!(lookup.lists(), folders, "one listing per folder, not per name");
+        }
+    }
+
+    /// A `.cmd` shim comes before the extensionless script beside it, and `.exe` before `.cmd`, with
+    /// or without a listing.
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_keeps_the_order_windows_would_start_things_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("Tool.CMD"), "@echo off\n").unwrap();
+        std::fs::write(dir.path().join("both.cmd"), "@echo off\n").unwrap();
+        std::fs::write(dir.path().join("both.exe"), "x").unwrap();
+        let mut lookup = Lookup::new(joined(&[dir.path()]));
+        let found = which_in_scan("tool", &mut lookup);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("tool.cmd")), "{found:?}");
+        let both = which_in_scan("both", &mut lookup);
+        assert!(both[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")), "{both:?}");
+        assert_same(joined(&[dir.path()]), &["tool", "TOOL", "both"]);
     }
 }

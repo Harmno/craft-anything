@@ -5,7 +5,7 @@
 use crate::feed;
 use crate::inbox::{Answer, Inbox};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use crate::workspace::Workspace;
+use crate::workspace::{ACTION_KINDS, ActionKind, Approval, ProjectUsage, USAGE_FILE, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
+
+/// Sets an unreadable usage.json aside and starts counting again.
+pub const USAGE_RESET_TOOL: &str = "project_usage_reset";
 
 /// Most feed items one call returns.
 const MAX_ITEMS: usize = 200;
@@ -142,6 +145,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_questions_set,
         },
         ToolSpec {
+            id: "project_approvals_set",
+            title: "Choose what the builder's approvals get",
+            summary: "Choose, for one kind of builder action in a project, whether it goes ahead (`allow`), waits for the person's OK on a card (`ask`) or is refused (`refuse`); `default` follows Auto mode. Kinds: `web` (reading websites, searching), `commands` (outside the usual build commands), `outside_files` (changing files outside the project), `publish` (git push, npm publish, gh pr create…), `delete_outside`, `system` (system changes and files, Craft Anything's own records), `other_tools`. With no kind, says what every kind gets now. Takes effect from the builder's next action, also mid-build. Only the person changes these: an agent's call may only make a kind stricter.",
+            beginner: "Chooses what the builder may do without asking you.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<ApprovalsParams>,
+            run: project_approvals_set,
+        },
+        ToolSpec {
             id: "project_build_finish",
             title: "Call the build done",
             summary: "The person is happy with the build as it is (#210): its status becomes Ready and the conversation says they called it done, so a paused, stopped or failed build no longer offers to carry on. Everything so far is kept, and a new message carries on from here. It doesn't stop a build that is still running: pause it first.",
@@ -174,7 +188,32 @@ pub fn specs() -> Vec<ToolSpec> {
             input_schema: schema_of::<AllowAssetsParams>,
             run: project_assets_allow,
         },
+        ToolSpec {
+            id: USAGE_RESET_TOOL,
+            title: "Count a project's usage again",
+            summary: "When a project's usage.json can't be read (project_show says `usage_unreadable`), no run can add to it, so nothing more is counted. This moves it aside as usage.unreadable.json, kept in the project folder, and starts a new record: later runs are counted again, and the new figures leave out what came before (`restarted`). A readable usage.json is never replaced.",
+            beginner: "Starts counting a project's AI use again when its record is broken.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<UsageResetParams>,
+            run: project_usage_reset,
+        },
     ]
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UsageResetParams {
+    /// The project's folder.
+    pub project: PathBuf,
+}
+
+fn project_usage_reset(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: UsageResetParams = parse_params(params)?;
+    let ws = open(&p.project)?;
+    let aside = ProjectUsage::reset(&ws.root)?;
+    Ok(ToolOutput::Value(json!({"project": ws.root.display().to_string(), "set_aside": aside.display().to_string(), "usage": ws.usage().known()})))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -347,9 +386,9 @@ fn project_build_finish(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let p: FinishParams = parse_params(params)?;
     let mut ws = open(&p.project)?;
     ws.set_status(Status::Ready, CALLED_DONE)?;
-    let mut items = feed::load(&ws);
+    let mut items = feed::load_for_write(&ws);
     items.push(feed::FeedItem::Step { step: Step::Done, text: CALLED_DONE.into() });
-    feed::save(&ws.root, &items)?;
+    feed::save(&ws.root, &mut items)?;
     Ok(ToolOutput::Value(json!({"project": ws.root, "status": ws.manifest.status})))
 }
 
@@ -382,6 +421,86 @@ fn project_questions_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         "chosen": ws.manifest.questions,
         "app_default": settings.questions(),
     })))
+}
+
+/// What one kind of a project's builder actions should get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    Allow,
+    Ask,
+    Refuse,
+    /// What Auto mode gives it.
+    Default,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalsParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The kind of action (`publish`, `web`…); none just reads what every kind gets.
+    #[serde(default)]
+    pub kind: Option<ActionKind>,
+    /// `allow`, `ask`, `refuse` or `default`; needed with `kind`.
+    #[serde(default)]
+    pub mode: Option<ApprovalChoice>,
+}
+
+fn project_approvals_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ApprovalsParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    let auto_mode = ctx.session.settings.auto_mode;
+    let mut set = None;
+    match (p.kind, p.mode) {
+        (Some(kind), Some(mode)) => {
+            set = Some(kind);
+            let chosen = match mode {
+                ApprovalChoice::Allow => Some(Approval::Allow),
+                ApprovalChoice::Ask => Some(Approval::Ask),
+                ApprovalChoice::Refuse => Some(Approval::Refuse),
+                ApprovalChoice::Default => None,
+            };
+            // A builder (or any agent) can't let itself do more: what it's held to is the person's
+            // to loosen, from the app or the CLI. Checked with Auto mode on and off, so switching it
+            // later doesn't hand over what the agent changed (an unchosen kind set to its default
+            // now, or a refusal given back to a default that asks).
+            let agent = matches!(ctx.caller, crate::Caller::Mcp | crate::Caller::Agent);
+            let looser = [true, false]
+                .into_iter()
+                .any(|auto| chosen.unwrap_or_else(|| kind.default_in(auto)).strictness() < ws.manifest.approval(kind, auto).strictness());
+            if agent && looser {
+                return Err(ToolError::new(ErrorCode::NoPermission, format!("An agent can't loosen what \"{}\" gets in this project.", kind.name()))
+                    .with_remediation("Ask the person to change it in the app (the project's approvals) or with the CLI."));
+            }
+            ws.set_person(|m| match chosen {
+                Some(a) => {
+                    m.approvals.insert(kind, a);
+                }
+                None => {
+                    m.approvals.remove(&kind);
+                }
+            })?;
+        }
+        (Some(_), None) => return Err(ToolError::invalid("mode is needed with kind: allow, ask, refuse or default")),
+        (None, Some(_)) => return Err(ToolError::invalid("kind is needed with mode")),
+        (None, None) => {}
+    }
+    let kinds: Vec<Value> = ACTION_KINDS
+        .iter()
+        .map(|r| {
+            json!({
+                "kind": r.kind,
+                "what": r.what,
+                "gets": ws.manifest.approval(r.kind, auto_mode),
+                "chosen": ws.manifest.approvals.get(&r.kind),
+                "default": r.kind.default_in(auto_mode),
+            })
+        })
+        .collect();
+    // The kind just set and what it gets now, so a client can say what changed.
+    let set = set.map(|k| json!({"kind": k, "gets": ws.manifest.approval(k, auto_mode), "chosen": ws.manifest.approvals.get(&k)}));
+    Ok(ToolOutput::Value(json!({"project": ws.root, "auto_mode": auto_mode, "set": set, "kinds": kinds})))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -446,7 +565,10 @@ fn open(project: &std::path::Path) -> Result<Workspace, ToolError> {
 
 fn summary(ws: &Workspace) -> Value {
     let m = &ws.manifest;
-    json!({
+    // An unreadable usage.json is never shown as zeros: `usage` is null and `usage_unreadable` says why.
+    let usage = ws.usage();
+    let usage_unreadable = usage.is_unreadable();
+    let mut out = json!({
         "name": m.name,
         "folder": ws.root.display().to_string(),
         "app_folder": ws.app_dir().display().to_string(),
@@ -459,8 +581,16 @@ fn summary(ws: &Workspace) -> Value {
         "updated_ms": m.updated_ms,
         "last_check": m.checks.last(),
         "waiting": Inbox::new(ws.inbox_dir()).pending().len(),
-        "usage": ws.usage(),
-    })
+        "usage": usage.known(),
+        "usage_unreadable": usage_unreadable,
+    });
+    if usage_unreadable && let Some(o) = out.as_object_mut() {
+        o.insert(
+            "usage_note".into(),
+            json!(format!("The project's {USAGE_FILE} couldn't be read, so what its builds used and spent isn't known, and no run adds to it. {USAGE_RESET_TOOL} sets it aside and starts counting again.")),
+        );
+    }
+    out
 }
 
 fn project_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -479,7 +609,7 @@ fn project_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
 fn project_show(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ShowParams = parse_params(params)?;
     let ws = open(&p.project)?;
-    let items = feed::load(&ws);
+    let items = feed::for_display(&ws);
     let limit = p.limit.unwrap_or(MAX_ITEMS).clamp(1, MAX_ITEMS);
     let offset = p.offset.unwrap_or_else(|| items.len().saturating_sub(limit)).min(items.len());
     let page: Vec<&feed::FeedItem> = items.iter().skip(offset).take(limit).collect();
@@ -497,11 +627,6 @@ fn project_inbox_answer(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let p: AnswerParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let inbox = Inbox::new(ws.inbox_dir());
-    // Taken before it's answered: the session that asked may read and remove it right after.
-    let Some(question) = inbox.pending().into_iter().find(|r| r.id == p.id) else {
-        return Err(ToolError::new(ErrorCode::NotFound, format!("No question {} is waiting in this project.", p.id))
-            .with_remediation("Use project_show to see the questions still waiting."));
-    };
     let answer = Answer { choice: p.choice, text: p.text, allow: p.allow, always: p.always };
     let shown = match answer.allow {
         Some(true) if answer.always => "Always allowed".to_string(),
@@ -509,11 +634,7 @@ fn project_inbox_answer(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         Some(false) => "Not allowed".to_string(),
         None => answer.as_text(),
     };
-    inbox.answer(&p.id, &answer)?;
-    // Into the saved conversation; a running build keeps answers it finds there when it saves.
-    if let Err(e) = feed::record_answer(&ws, &question, &shown) {
-        log::warn!("answer not added to the conversation: {}", e.message);
-    }
+    inbox.answer_recorded(&ws, &p.id, &answer, &shown)?;
     Ok(ToolOutput::Value(json!({"answered": p.id, "shown": shown})))
 }
 
@@ -638,6 +759,42 @@ mod tests {
         assert!(call("project_show", json!({"project": d.path().join("nope")})).is_err());
     }
 
+    /// An unreadable usage.json is said to be unknown, never shown as zeros.
+    #[test]
+    fn a_projects_unreadable_usage_is_unknown_not_zero() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let show = || e.call("project_show", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+
+        let none = show();
+        assert_eq!((none["usage_unreadable"].clone(), none["usage"]["cost_usd"].clone()), (json!(false), json!(0.0)), "{none}");
+        assert!(none.get("usage_note").is_none());
+
+        std::fs::write(ws.root.join(USAGE_FILE), b"{ not json").unwrap();
+        let bad = show();
+        assert_eq!(bad["usage_unreadable"], true, "{bad}");
+        assert!(bad["usage"].is_null(), "no zeros stand in for it: {bad}");
+        assert!(bad["usage_note"].as_str().unwrap().contains("isn't known"));
+        let list = e.call("project_list", json!({"projects_dir": d.path()}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert_eq!(list["result"]["projects"][0]["usage_unreadable"], true);
+
+        assert!(bad["usage_note"].as_str().unwrap().contains(USAGE_RESET_TOOL));
+
+        // Set aside, it's counted again, and said to leave out what came before.
+        let reset = e.call(USAGE_RESET_TOOL, json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+        assert_eq!(reset["usage"]["restarted"], true, "{reset}");
+        assert!(ws.root.join(crate::workspace::USAGE_SET_ASIDE).is_file());
+        let counted = show();
+        assert_eq!((counted["usage_unreadable"].clone(), counted["usage"]["restarted"].clone()), (json!(false), json!(true)), "{counted}");
+        let readable = e.call(USAGE_RESET_TOOL, json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert!(readable.message.contains("can be read"), "{readable:?}");
+
+        std::fs::write(ws.root.join(USAGE_FILE), br#"{"version":1,"cost_usd":2.5,"priced":true}"#).unwrap();
+        let known = show();
+        assert_eq!((known["usage_unreadable"].clone(), known["usage"]["cost_usd"].clone()), (json!(false), json!(2.5)), "{known}");
+    }
+
     #[test]
     fn a_projects_asset_budget_is_read_and_set() {
         let d = tempfile::tempdir().unwrap();
@@ -648,17 +805,21 @@ mod tests {
         assert_eq!(call(json!({"project": ws.root, "budget_usd": 12.5})).unwrap()["budget_usd"], 12.5);
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.asset_budget_usd, 12.5);
         assert!(call(json!({"project": ws.root, "budget_usd": -1})).is_err());
+        // #1825: a model wrote the number as text; it is read as the number it is, not refused.
+        assert_eq!(call(json!({"project": ws.root, "budget_usd": "7.5"})).unwrap()["budget_usd"], 7.5);
     }
 
     /// #504: the plan card is folded by a tool too (the app's button calls it), and says whether
     /// it folded anything.
     #[test]
     fn a_plan_is_folded_by_its_tool_and_says_whether_it_did() {
-        use crate::feed::{FeedItem, PlanStep, UserItem, save, visible_plan};
+        use crate::feed::{FeedItem, PlanStep, load_for_write, save, visible_plan};
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Game", "A game", TargetRef::None).unwrap();
         let steps = vec![PlanStep { text: "Lay out".into(), doing: "Laying out".into(), status: crate::feed::PlanStatus::Todo }];
-        save(&ws.root, &[FeedItem::User(UserItem::Text("A game".into())), FeedItem::Plan(steps)]).unwrap();
+        let mut items = load_for_write(&ws);
+        items.push(FeedItem::Plan(steps));
+        save(&ws.root, &mut items).unwrap();
         let e = Engine::new(crate::testing::session());
         let fold = || e.call("project_plan_fold", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"]["folded"].clone());
         assert_eq!(fold().unwrap(), true);

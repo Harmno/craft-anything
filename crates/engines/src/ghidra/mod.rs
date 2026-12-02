@@ -74,8 +74,9 @@ pub trait DeepDecompiler: Send + Sync {
         None
     }
     /// Decompile the function at `entry` (an address in the engine's own space). `Ok(None)` means
-    /// the engine has no better answer.
-    fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, GhidraError>;
+    /// the engine has no better answer. `cancel` is checked while waiting for the engine or its
+    /// reply. `waiting` gets a line now and then while it waits (#1714).
+    fn decompile(&self, entry: u64, cancel: &dyn Fn() -> bool, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, GhidraError>;
     /// List the functions the engine found.
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError>;
 }
@@ -140,7 +141,8 @@ pub struct Config {
     pub language_id: Option<String>,
     /// A compiler-spec id paired with `language_id`, passed as `-cspec` (ignored without one).
     pub compiler_spec: Option<String>,
-    /// Java's memory for Ghidra in GB ([`HEAP_GB`] bounds it); `None`: half this computer's memory.
+    /// Java's memory for Ghidra in GB ([`SET_HEAP_GB`] bounds it); `None`: half this computer's
+    /// memory, within [`HEAP_GB`].
     pub memory_gb: Option<u64>,
 }
 
@@ -189,9 +191,15 @@ pub(crate) fn analyse_args(
     a
 }
 
-/// The memory Java may give Ghidra, in GB: at least 4 (Ghidra's own default of 2 GB crawls or runs
-/// out on a big game), at most 31 (past that Java loses its compressed pointers).
+/// The memory Java may give Ghidra when the person hasn't set it, in GB: at least 4 (Ghidra's own
+/// default of 2 GB crawls or runs out on a big game), at most 31 (past that Java loses its
+/// compressed pointers).
 pub const HEAP_GB: std::ops::RangeInclusive<u64> = 4..=31;
+
+/// The memory a person may set for Ghidra, in GB. Below [`HEAP_GB`]'s floor too: on a computer or
+/// container with little memory a 4 GB heap can stall everything else, while a small program
+/// analyses fine in 1 GB (#2425). The floor of 4 is for the automatic amount only.
+pub const SET_HEAP_GB: std::ops::RangeInclusive<u64> = 1..=31;
 
 /// A rough guide to the memory a program of a given size wants: (programs up to this many MB,
 /// GB). Bigger than the last row: [`BIG_PROGRAM_GB`].
@@ -210,9 +218,9 @@ fn auto_heap_gb(machine_gb: Option<u64>) -> u64 {
     (machine_gb.unwrap_or(16) / 2).clamp(*HEAP_GB.start(), *HEAP_GB.end())
 }
 
-/// The Java heap setting for a run.
+/// The Java heap setting for a run: the person's amount within [`SET_HEAP_GB`], or the automatic one.
 fn ghidra_heap(cfg: &Config) -> String {
-    let gb = cfg.memory_gb.map(|g| g.clamp(*HEAP_GB.start(), *HEAP_GB.end())).unwrap_or_else(|| auto_heap_gb(machine_memory_gb()));
+    let gb = cfg.memory_gb.map(|g| g.clamp(*SET_HEAP_GB.start(), *SET_HEAP_GB.end())).unwrap_or_else(|| auto_heap_gb(machine_memory_gb()));
     format!("{gb}G")
 }
 
@@ -466,7 +474,9 @@ fn headless(cfg: &Config, runtime_root: &Path, args: Vec<OsString>, lifetime: Du
         .env("XDG_CACHE_HOME", runtime_root.join("tmp"))
         .env("XDG_CONFIG_HOME", runtime_root.join("home"))
         .env("XDG_DATA_HOME", runtime_root.join("home"))
-        // Ghidra's launcher reads this for the headless Java heap.
+        // Ghidra's launcher reads this for the headless Java heap (12.1 and later; before that its
+        // `support/analyzeHeadless` sets a fixed 2 GB and reads no variable). Every start, the
+        // analysis and the bridge, comes through here, so each gets the same amount.
         .env("GHIDRA_HEADLESS_MAXMEM", ghidra_heap(cfg))
         .stdin(StdinMode::Closed)
         .timeout(lifetime)
@@ -500,6 +510,121 @@ fn lock_is_fresh(lock: &Path) -> bool {
     std::fs::metadata(lock).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < LOCK_STALE))
 }
 
+/// A project folder a stale lock was guarding, moved out of the way instead of removed: a Ghidra
+/// that outlived the app that started it keeps writing into its own folder, not into the one this
+/// analysis is about to fill (#951). Dropping it frees the room once this analysis has its own.
+struct Aside(PathBuf);
+
+impl Drop for Aside {
+    /// Free the room once this analysis has a folder of its own.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Move `project_dir` aside if anything is there, and say where. Fails where the folder cannot be
+/// moved — Windows refuses while a process has files open in it — which is exactly the case a
+/// caller must read as *another analysis is still going* rather than as *nothing to do*.
+fn set_aside(project_dir: &Path) -> std::io::Result<Option<Aside>> {
+    if !project_dir.exists() {
+        return Ok(None);
+    }
+    let token = random_token();
+    let aside = project_dir.with_extension(format!("orphaned-{}", token.get(..8).unwrap_or(&token)));
+    match std::fs::rename(project_dir, &aside) {
+        Ok(()) => Ok(Some(Aside(aside))),
+        // Gone between the check and the move: nothing to move, not a reason to wait.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a refused move may pass: Windows reports a folder it has open files in as a permission
+/// and an antivirus holding a handle looks the same for a moment.
+/// Anything else — a path we cannot even name — is the caller's to hear now, not after a timeout.
+fn move_may_pass(e: &std::io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION: what Windows says for a folder another
+    // process has open without delete sharing, which is the live Ghidra this whole change is
+    // about. Rust files both under `Uncategorized`, which is unstable, so the system code is read
+    // directly — the one thing that makes this branch mean anything on Windows.
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock)
+        || matches!(e.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION))
+}
+
+/// The error for a move that cannot pass: the lock goes back first, because left behind it reads
+/// to every other process as an analysis in progress. What the person hears is the move, and a
+/// lock that also cannot be released is named beside it rather than hiding it.
+fn refuse_move(lock: &Path, project_dir: &Path, refusal: &std::io::Error) -> GhidraError {
+    let moving = format!("moving {} out of the way: {refusal}", project_dir.display());
+    match release(lock) {
+        Ok(()) => GhidraError::Launch(moving),
+        // The second reason without the outer "could not start Ghidra", which would read twice.
+        Err(GhidraError::Launch(also)) => GhidraError::Launch(format!("{moving}; and {also}")),
+        Err(other) => GhidraError::Launch(format!("{moving}; and {other}")),
+    }
+}
+
+/// Give the analysis lock back. A lock this process cannot release would read to everyone else as
+/// an analysis in progress, so it ends the attempt with the reason instead of waiting it out.
+fn release(lock: &Path) -> Result<(), GhidraError> {
+    match std::fs::remove_file(lock) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GhidraError::Launch(format!("releasing the analysis lock {}: {e}", lock.display()))),
+    }
+}
+
+/// The start of the folder names Ghidra gives this system's native programs (`mac_arm_64`, ...).
+/// None where we don't know them, so nothing is refused there.
+fn native_folder_prefix() -> Option<&'static str> {
+    if cfg!(target_os = "macos") {
+        Some("mac_")
+    } else if cfg!(target_os = "linux") {
+        Some("linux_")
+    } else if cfg!(windows) {
+        Some("win_")
+    } else {
+        None
+    }
+}
+
+/// Whether an install at `root` has a decompiler for a system whose folders start with `prefix`.
+/// Ghidra's public releases leave macOS out, and building them puts them under `build/os`.
+/// An install laid out in a way we don't recognise counts as having one: Ghidra then decides.
+fn has_decompiler_for(root: &Path, prefix: &str) -> bool {
+    let decompiler = root.join("Ghidra").join("Features").join("Decompiler");
+    let shipped = decompiler.join("os");
+    if !shipped.is_dir() {
+        return true;
+    }
+    [shipped, decompiler.join("build").join("os")].iter().any(|folder| {
+        std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(prefix) && ["decompile", "decompile.exe"].iter().any(|exe| e.path().join(exe).is_file()))
+        })
+    })
+}
+
+/// Stops before a long analysis that couldn't lead to pseudo-code: without its decompiler program
+/// Ghidra analyses for as long as ever and then answers nothing.
+fn check_decompiler(analyze_headless: &Path) -> Result<(), GhidraError> {
+    let Some(prefix) = native_folder_prefix() else { return Ok(()) };
+    // <install>/support/analyzeHeadless; a linked launcher is followed to the real install.
+    let launcher = std::fs::canonicalize(analyze_headless).unwrap_or_else(|_| analyze_headless.to_path_buf());
+    let Some(root) = launcher.parent().and_then(Path::parent) else { return Ok(()) };
+    if has_decompiler_for(root, prefix) {
+        return Ok(());
+    }
+    let gradle = root.join("support").join("gradle");
+    Err(GhidraError::Launch(format!(
+        "this Ghidra has no decompiler program for this computer, which its public downloads leave out on macOS. Build it once by running `./gradlew buildNatives` in {}",
+        gradle.display()
+    )))
+}
+
 /// Make sure the target is analysed and saved in its cached project, analysing it now if no one
 /// has (a big program can take hours; it happens once). If another process is already analysing
 /// it, wait for that instead of starting over. Returns the cached project folder, as the path to
@@ -513,6 +638,10 @@ pub fn analyse(
     cancel: &Cancel<'_>,
     progress: &Progress<'_>,
 ) -> Result<PathBuf, GhidraError> {
+    check_decompiler(&cfg.analyze_headless)?;
+    // A Java known to be too old (or a folder set as Ghidra's Java with none in it) stops here,
+    // before the program starts, with the versions spelled out.
+    get::check_java(cfg)?;
     let started = Instant::now();
     let minutes = || started.elapsed().as_secs() / 60;
     let deadline = started + cfg.startup_timeout;
@@ -521,7 +650,10 @@ pub fn analyse(
     let lock = lock_path(&project_dir);
     // The lock sits beside the project, in the cache folder a fresh store doesn't have yet.
     make_private_dir(lock.parent().unwrap_or(&root))?;
-    loop {
+    // Why a move was refused last, so a timeout says what actually kept this waiting.
+    let mut held_by: Option<String> = None;
+    // The loop ends by handing over what it moved aside, if anything.
+    let kept_aside = loop {
         if is_analysed(&project_dir) {
             return Ok(project_dir);
         }
@@ -529,7 +661,11 @@ pub fn analyse(
             return Err(GhidraError::Cancelled);
         }
         if Instant::now() >= deadline {
-            return Err(GhidraError::Timeout(format!("Ghidra's analysis didn't finish within {} s", cfg.startup_timeout.as_secs())));
+            let why = match &held_by {
+                Some(e) => format!(": the folder an earlier analysis left could not be moved out of the way ({e})"),
+                None => String::new(),
+            };
+            return Err(GhidraError::Timeout(format!("Ghidra's analysis didn't finish within {} s{why}", cfg.startup_timeout.as_secs())));
         }
         if lock_is_fresh(&lock) {
             progress(0.05, &format!("waiting for Ghidra's analysis of this program, started earlier ({} min so far)", minutes()));
@@ -537,21 +673,34 @@ pub fn analyse(
             continue;
         }
         // Stale or none: take it (create_new, so only one of two racing processes wins).
-        let _ = std::fs::remove_file(&lock);
+        release(&lock)?;
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
-            Ok(_) => break,
+            Ok(_) => {}
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
                 return Err(GhidraError::Launch(format!("taking the analysis lock {}: {e}", lock.display())));
             }
-            Err(_) => {}
+            // Another process won the race: look at the folder again.
+            Err(_) => continue,
         }
-    }
+        // Whatever the dead process left is moved, not removed, so a Ghidra that outlived it keeps
+        // its own folder. A refusal to move it means that Ghidra is still working: wait for it.
+        match set_aside(&project_dir) {
+            Ok(aside) => break aside,
+            Err(e) if !move_may_pass(&e) => return Err(refuse_move(&lock, &project_dir, &e)),
+            Err(e) => {
+                release(&lock)?;
+                held_by = Some(e.to_string());
+                progress(0.05, &format!("waiting for the analysis of this program already under way ({e})"));
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    };
     let held = HeldLock(lock.clone());
+    let _aside = kept_aside;
     let scratch = Scratch::new(&root, "ghidra-analysis")?;
     let program = format!("target-{}", target_sha256.get(..12).unwrap_or(target_sha256));
     // Beside the saved analysis, so it can be read after a failure.
     let log = project_dir.with_extension("log");
-    remove_soon(&project_dir);
     make_private_dir(&project_dir)?;
     let script_dir = scratch.0.join("scripts");
     make_private_dir(&script_dir)?;
@@ -573,6 +722,8 @@ pub fn analyse(
     let mut last_progress = Instant::now();
     let done = loop {
         if cancel() {
+            // Confirmed here: the caller may be the app closing, and a drop only raises a flag (#946).
+            running.kill_and_wait(Duration::from_secs(10));
             return Err(GhidraError::Cancelled);
         }
         if let Some(r) = running.wait_timeout(Duration::from_millis(500)) {
@@ -722,14 +873,42 @@ impl DeepDecompiler for Session {
         self.image_base
     }
 
-    fn decompile(&self, entry: u64) -> Result<Option<DeepFunction>, GhidraError> {
-        let never_cancel = || false;
-        let v = self.lock().request(
-            "native_function_pseudocode",
-            serde_json::json!({"address": format!("{entry:#x}")}),
-            &never_cancel,
-            Self::request_deadline(),
-        )?;
+    fn decompile(&self, entry: u64, cancel: &dyn Fn() -> bool, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, GhidraError> {
+        let said = std::cell::RefCell::new(String::new());
+        // Once a minute, from the first: most decompiles take seconds and say nothing.
+        let say = |since: Instant, what: &dyn Fn(u64) -> String| {
+            let minutes = since.elapsed().as_secs() / 60;
+            let line = if minutes == 0 { return } else { what(minutes) };
+            if *said.borrow() != line {
+                waiting(&line);
+                *said.borrow_mut() = line;
+            }
+        };
+        // A decompile ahead of this one holds the bridge, for up to its own request time (#1711).
+        let queued = Instant::now();
+        let mut client = loop {
+            if cancel() {
+                return Err(GhidraError::Cancelled);
+            }
+            match self.client.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    say(queued, &|m| format!("Waiting for Ghidra to finish decompiling another function ({m} min so far)"));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        };
+        let asked = Instant::now();
+        let limit = REQUEST_TIME.as_secs() / 60;
+        let still = || {
+            if cancel() {
+                return true;
+            }
+            say(asked, &|m| format!("Ghidra is decompiling this function ({m} min so far; it gives up at {limit} min)"));
+            false
+        };
+        let v = client.request("native_function_pseudocode", serde_json::json!({"address": format!("{entry:#x}")}), &still, Self::request_deadline())?;
         Ok(decompiled(entry, &v))
     }
 

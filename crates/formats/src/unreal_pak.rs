@@ -35,6 +35,7 @@ pub struct Footer {
     /// The key's GUID (all zero when the default key, or none, is used), from version 7.
     pub encryption_key_guid: Option<String>,
     /// Compression method names by index (index 0 means "none"; these are 1, 2, …), from version 8.
+    /// Empty slots before a later name stay in place; unused trailing slots are omitted.
     pub compression_methods: Vec<String>,
     /// How many method name slots the footer has: 4 in the first version-8 paks (Unreal 4.22),
     /// whose entries store the method index in one byte, else 5.
@@ -82,7 +83,7 @@ pub struct Index {
     pub plain: Vec<Entry>,
 }
 
-/// A bounds-checked little-endian cursor (shared with [`crate::unreal_iostore`]).
+/// A bounds-checked little-endian cursor for Unreal packages, archives and textures.
 pub(crate) struct Cur<'a> {
     data: &'a [u8],
     pos: usize,
@@ -91,6 +92,9 @@ pub(crate) struct Cur<'a> {
 impl<'a> Cur<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Cur { data, pos: 0 }
+    }
+    pub(crate) fn position(&self) -> usize {
+        self.pos
     }
     pub(crate) fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8], FormatError> {
         let end = self.pos.checked_add(n).filter(|e| *e <= self.data.len()).ok_or_else(|| FormatError::Truncated(what.to_string()))?;
@@ -112,6 +116,9 @@ impl<'a> Cur<'a> {
         let b = self.take(8, what)?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
+    pub(crate) fn i64(&mut self, what: &str) -> Result<i64, FormatError> {
+        Ok(self.u64(what)? as i64)
+    }
     /// A count that must be non-negative and plausible for what's left (`min_each` bytes each).
     pub(crate) fn count(&mut self, what: &str, min_each: usize) -> Result<usize, FormatError> {
         let n = self.i32(what)?;
@@ -128,10 +135,18 @@ impl<'a> Cur<'a> {
         if chars > MAX_STRING {
             return Err(FormatError::Malformed(format!("{what} is {chars} characters long")));
         }
+        let no_terminator = || FormatError::Malformed(format!("{what} has no terminating NUL"));
         let s = if n >= 0 {
-            String::from_utf8_lossy(self.take(chars, what)?).into_owned()
+            let b = self.take(chars, what)?;
+            if chars != 0 && b.last() != Some(&0) {
+                return Err(no_terminator());
+            }
+            String::from_utf8_lossy(b).into_owned()
         } else {
             let b = self.take(chars * 2, what)?;
+            if !b.ends_with(&[0, 0]) {
+                return Err(no_terminator());
+            }
             String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())
         };
         Ok(s.trim_end_matches('\0').to_string())
@@ -170,6 +185,7 @@ pub fn footer(tail: &[u8], file_len: u64) -> Result<Footer, FormatError> {
                 method_slots += 1;
                 let name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
                 if !name.is_empty() {
+                    compression_methods.resize_with(method_slots - 1, String::new);
                     compression_methods.push(name);
                 }
             }
@@ -199,7 +215,7 @@ fn record_size(footer: &Footer, compressed: bool, blocks: usize) -> u64 {
 fn method_name(footer: &Footer, index: u32) -> String {
     match index {
         0 => "none".into(),
-        n => footer.compression_methods.get(n as usize - 1).cloned().unwrap_or_else(|| format!("method {n}")),
+        n => footer.compression_methods.get(n as usize - 1).filter(|name| !name.is_empty()).cloned().unwrap_or_else(|| format!("method {n}")),
     }
 }
 

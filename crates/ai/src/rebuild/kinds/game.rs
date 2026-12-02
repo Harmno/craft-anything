@@ -8,6 +8,47 @@ use craft_anything_engines::game;
 const ASSETS_NOW_OFF: &str =
     "Generated assets are now off for this project: don't make more with assets_image_generate or assets_model_generate. Keep the ones already in app/.";
 
+/// Whether `at` starts a word, where a hyphen joins it to the word before: "(level editor)", but
+/// not "low-level" or "multilevel".
+fn starts_word(request: &str, at: usize) -> bool {
+    request.get(..at).and_then(|s| s.chars().next_back()).is_none_or(|c| !c.is_alphanumeric() && c != '-')
+}
+
+/// A number of players as its own words: "2-player", "(four players)", but not "MPEG-2 player",
+/// "mp2 player", "12 player" or "two playerctl".
+fn says_player_count(request: &str) -> bool {
+    let ends_word = |rest: &str| rest.strip_prefix('s').unwrap_or(rest).chars().next().is_none_or(|c| !c.is_alphanumeric());
+    ["2", "3", "4", "two", "three", "four"].iter().any(|n| {
+        ["-player", " player"].iter().any(|player| {
+            let phrase = format!("{n}{player}");
+            request.match_indices(&phrase).any(|(at, _)| {
+                starts_word(request, at)
+                    && request.get(..at).and_then(|before| before.split_whitespace().next_back()) != Some("mpeg")
+                    && request.get(at + phrase.len()..).is_some_and(ends_word)
+            })
+        })
+    })
+}
+
+/// Read weaker game cues in their own phrase. A later game cue can still win.
+fn says_play(request: &str) -> bool {
+    let request = request.split_whitespace().collect::<Vec<_>>().join(" ");
+    says_player_count(&request)
+        || request
+            .match_indices("level")
+            .any(|(at, _)| starts_word(&request, at) && !matches!(request.get(..at).and_then(|s| s.split_whitespace().next_back()), Some("low" | "high")))
+        || ["single player", "single-player", "singleplayer"].iter().any(|phrase| {
+            request.match_indices(phrase).any(|(at, _)| {
+                let rest = request.get(at + phrase.len()..).unwrap_or_default();
+                let subject = rest.strip_prefix(" app for ").or_else(|| rest.strip_prefix(" application for "));
+                let medium = subject.and_then(|s| s.split(|c: char| !c.is_alphanumeric()).next());
+                starts_word(&request, at)
+                    && rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+                    && !matches!(medium, Some("audio" | "video" | "videos" | "music" | "movies" | "films"))
+            })
+        })
+}
+
 pub struct GameKind;
 
 impl GameKind {
@@ -28,12 +69,40 @@ impl TargetKind for GameKind {
         }
     }
 
+    /// A game wins when the stack is a game engine, or when the request says game, gameplay,
+    /// player, or the matching word in another language the catalogues translate.
     fn detect(&self, cx: &DetectCx) -> Option<u32> {
         // Built with a game engine (the person picked a game on Make): a game whatever its words
         // say ("Clone <its title> 1:1" never says "game").
-        if game::Builder::from_stack(cx.stack).is_some() {
+        // The Rust default is rewritten to the Bevy stack when the build uses it.
+        if game::Builder::from_stack(cx.stack).is_some() || cx.stack == "Bevy" {
             Some(200)
-        } else if cx.says(&["game", "gameplay", "steam", "level", "player", "游戏", "遊戲", "玩法", " spiel", "-spiel"]) {
+        // Not plain "player": a video or music player is an app (#953).
+        } else if says_play(&cx.request)
+            || cx.says(&[
+                "game",
+                "gameplay",
+                "steam",
+                "multiplayer",
+                "multi-player",
+                "multi player",
+                "游戏",
+                "遊戲",
+                "玩法",
+                " spiel",
+                "-spiel",
+                "gioco",
+                " trò chơi",
+                " jogo",
+                " oyun ",
+                " oyunu ",
+                " oyunun ",
+                " oyunlar",
+                "เกม",
+            ])
+            || says_game_in_spanish(cx)
+            || says_game_in_estonian(cx)
+        {
             Some(60)
         } else {
             None
@@ -71,21 +140,23 @@ impl TargetKind for GameKind {
         "a playable game that plays like the original: the same rules, controls, numbers and feel"
     }
 
+    /// Assemble the game's study, screenshot, self-test and optional generated-asset instructions.
+    /// Existing projects keep their own checks; website targets omit native-code study requirements.
     fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {
         let target = &cx.ws.manifest.target;
         if matches!(target, TargetRef::Website { .. }) {
-            return vec![screenshot::SCREENSHOT_CONTRACT.to_string(), self_test::SELF_TEST_CONTRACT.to_string()];
+            return vec![screenshot::contract(cx.sees_pictures), self_test::SELF_TEST_CONTRACT.to_string()];
         }
         // Paid, so only when the person turned it on for this project and a key is set up.
         let generated = cx.assets && cx.ws.manifest.generate_assets;
         if cx.ws.manifest.own_project() {
             return generated.then(|| assets_note(cx.ws, cx.image_model)).into_iter().collect();
         }
-        let mut s = vec![game_steps(cx.deep, cx.ghidra, matches!(target, TargetRef::Local { .. }), generated)];
+        let mut s = vec![game_steps(cx.deep, cx.ghidra, matches!(target, TargetRef::Local { .. }), generated, cx.sees_pictures)];
         if generated {
             s.push(assets_note(cx.ws, cx.image_model));
         }
-        s.push(screenshot::SCREENSHOT_CONTRACT.to_string());
+        s.push(screenshot::contract(cx.sees_pictures));
         s.push(self_test::SELF_TEST_CONTRACT.to_string());
         s
     }
@@ -114,7 +185,8 @@ impl TargetKind for GameKind {
 }
 
 /// Deep mode with the original's files: the build says which it used (`app/CREDITS.md`) and that
-/// it is for private use (`app/README.md` with `PRIVATE_USE_NOTE`), as the brief asks.
+/// it is for private use (`app/README.md` with `PRIVATE_USE_NOTE`), as the brief asks; or, when
+/// it used none, `app/CREDITS.md` says so with `NO_ORIGINALS_NOTE`.
 pub struct CreditsCheck;
 
 impl CreditsCheck {
@@ -133,9 +205,80 @@ impl Check for CreditsCheck {
 }
 
 /// Whether `app/` credits the original's files and says they're private, with the note.
+/// Spanish for "game" is *juego*, which also names a set: *un juego de herramientas* is a tool set,
+/// not a game. Only the game sense counts, so that phrase is excluded and the rest of *juego* is kept.
+fn says_game_in_spanish(cx: &DetectCx) -> bool {
+    let tool_set = cx.says(&["juego de herramienta"]);
+    (cx.says(&[" juego", " juegos"]) && !tool_set) || cx.says(&["jugabilidad", "videojuego"])
+}
+
+/// Estonian for "game" is *mäng*: its noun forms end in *mäng* or one of its case endings
+/// (*mängu*, *mängus*, *mängud*…), and compounds end the same way (*usumäng*, *lauamäng*). The
+/// verb *mängima* ("to play") and its forms begin with *mängi* (*mängiv*, *mängib*), so suffix
+/// matching keeps an app that plays music an app.
+///
+/// When the request names both a game and a website, the head of the main clause is the thing to
+/// build. The head is the last cue before the first comma (and before *nimega*, a name); a cue in
+/// a complement case marks a source or topic, not the head. So *Tee sellest mängust veebileht* is
+/// a website, while *Loo mäng nimega Veebileht* is a game.
+fn says_game_in_estonian(cx: &DetectCx) -> bool {
+    let words = main_clause_words(cx);
+    let game = last_head(&words, is_game_word);
+    let site = last_head(&words, is_site_word);
+    match (game, site) {
+        (Some(g), Some(s)) => g > s,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// The words of the request's main clause: before the first comma and before *nimega* (a name).
+fn main_clause_words<'a>(cx: &'a DetectCx) -> Vec<&'a str> {
+    let before_comma = cx.request.split(',').next().unwrap_or(&cx.request);
+    let count = before_comma.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
+    let mut words: Vec<&str> = cx.words.split_whitespace().take(count).collect();
+    if let Some(at) = words.iter().position(|w| *w == "nimega") {
+        words.truncate(at);
+    }
+    words
+}
+
+/// The last word that names the thing (not a complement) is the head of an Estonian noun phrase.
+fn last_head(words: &[&str], cue: fn(&str) -> bool) -> Option<usize> {
+    words.iter().enumerate().rev().find(|(_, w)| cue(w) && !is_complement_case(w)).map(|(i, _)| i)
+}
+
+fn is_game_word(w: &str) -> bool {
+    const FORMS: &[&str] = &[
+        "mäng",
+        "mängu",
+        "mängus",
+        "mängust",
+        "mängule",
+        "mängul",
+        "mänguga",
+        "mängud",
+        "mänge",
+        "mängude",
+        "mängudes",
+        "mängudest",
+        "mängudele",
+        "mängudel",
+        "mängudega",
+        "mängusid",
+        "mänguks",
+    ];
+    FORMS.iter().any(|f| w.ends_with(f))
+}
+
 fn credits(app: &Path) -> (bool, String) {
     // Whitespace collapsed, so a wrapped line still counts.
     let read = |name: &str| std::fs::read_to_string(app.join(name)).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    // Files the extraction step took out of the game are in the build, whatever CREDITS.md says.
+    let extracted = std::fs::read_dir(app.join("Original")).is_ok_and(|mut d| d.next().is_some());
+    if !extracted && read("CREDITS.md").contains(NO_ORIGINALS_NOTE) {
+        return (true, "app/CREDITS.md says the build uses none of the original's files.".into());
+    }
     let mut add = Vec::new();
     if !read("README.md").contains(PRIVATE_USE_NOTE) {
         add.push(format!("start app/README.md with this line, as written: \"{PRIVATE_USE_NOTE}\""));
@@ -145,8 +288,16 @@ fn credits(app: &Path) -> (bool, String) {
     }
     if add.is_empty() {
         (true, "app/README.md says the build is for private use and app/CREDITS.md lists the original's files.".into())
+    } else if extracted {
+        (false, format!("The original game's files are in app/Original/, so {}.", add.join(", and ")))
     } else {
-        (false, format!("This build uses the original game's own files, so {}.", add.join(", and ")))
+        (
+            false,
+            format!(
+                "If this build uses any of the original game's own files, {}. If it uses none, write this line in app/CREDITS.md instead, as written: \"{NO_ORIGINALS_NOTE}\"",
+                add.join(", and ")
+            ),
+        )
     }
 }
 
@@ -192,5 +343,21 @@ A private copy.",
         )
         .unwrap();
         assert!(!credits(d.path()).0, "the note must be there as written");
+    }
+
+    /// #2266: a build that uses none of the original's files says so instead of claiming it does,
+    /// unless files extracted from the game are in it.
+    #[test]
+    fn a_build_without_the_originals_files_says_so_instead() {
+        let d = tempfile::tempdir().unwrap();
+        let (ok, note) = credits(d.path());
+        assert!(!ok && note.contains(NO_ORIGINALS_NOTE), "the way out is offered: {note}");
+        std::fs::write(d.path().join("CREDITS.md"), format!("# Credits\n\n{NO_ORIGINALS_NOTE}\n")).unwrap();
+        let (ok, note) = credits(d.path());
+        assert!(ok && !note.contains("README"), "{note}");
+        std::fs::create_dir_all(d.path().join("Original")).unwrap();
+        std::fs::write(d.path().join("Original/MANIFEST.md"), "- Rock.png").unwrap();
+        let (ok, note) = credits(d.path());
+        assert!(!ok && note.contains(PRIVATE_USE_NOTE) && !note.contains(NO_ORIGINALS_NOTE), "extracted files are in the build: {note}");
     }
 }
