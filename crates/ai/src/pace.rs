@@ -76,18 +76,16 @@ enum Hold {
     Tokens,
 }
 
-/// Book this request's place and the time it may start. The request limit takes its slot now,
-/// so requests waiting together queue up; the token limit waits out tokens already reported.
-fn book(backend: &str, gap: Duration, cap: Option<u64>, window: Duration) -> (Instant, Option<Hold>) {
-    let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = slots.entry(backend.to_string()).or_insert(Slot { next: None, spends: Vec::new() });
-    let now = Instant::now();
+/// When this request may start, and when the one after it may. A request gap is counted from
+/// that start once a token hold is included, so requests waiting on the same tokens don't share
+/// one start. With no token cap, requests still queue a gap apart. With no gap, only the token
+/// hold applies. The token limit waits out tokens already reported.
+fn place(slot: &mut Slot, now: Instant, gap: Duration, cap: Option<u64>, window: Duration) -> (Instant, Option<Hold>) {
     slot.spends.retain(|(t, _)| now.saturating_duration_since(*t) < window);
     let mut at = now;
     let mut hold = None;
     if !gap.is_zero() {
         let rpm = slot.next.map_or(now, |t| t.max(now));
-        slot.next = Some(rpm + gap);
         if rpm > now {
             at = rpm;
             hold = Some(Hold::Requests);
@@ -100,7 +98,17 @@ fn book(backend: &str, gap: Duration, cap: Option<u64>, window: Duration) -> (In
             hold = Some(Hold::Tokens);
         }
     }
+    if !gap.is_zero() {
+        slot.next = Some(at.checked_add(gap).unwrap_or(at));
+    }
     (at, hold)
+}
+
+/// Book this request's place and the time it may start.
+fn book(backend: &str, gap: Duration, cap: Option<u64>, window: Duration) -> (Instant, Option<Hold>) {
+    let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = slots.entry(backend.to_string()).or_insert(Slot { next: None, spends: Vec::new() });
+    place(slot, Instant::now(), gap, cap, window)
 }
 
 fn remember(backend: &str, tokens: u64, window: Duration) {
@@ -285,24 +293,43 @@ mod tests {
         (start.elapsed(), said)
     }
 
-    /// #668: once reported tokens fill the minute, the next request waits until that spend ages out.
+    /// #668: once reported tokens fill the window, a later request waits until that spend ages
+    /// out. The wait is whatever remains of the original window, not a fresh one from now.
     #[test]
     fn a_spent_token_budget_waits_until_the_window_frees() {
-        let window = Duration::from_millis(200);
-        let (first, said) = spend("pace-test-tpm", 100, 100, window, &Stop::default());
-        assert!(first < Duration::from_millis(100), "the first request goes at once, took {first:?}");
-        assert!(said.is_empty());
-        let (second, said) = spend("pace-test-tpm", 1, 100, window, &Stop::default());
-        assert!(second >= window, "it waits once the budget is spent, took {second:?}");
-        assert!(second < Duration::from_secs(5), "it proceeds when the window frees the spend, took {second:?}");
-        assert!(said.is_empty(), "a wait under two seconds is not said");
+        let window = Duration::from_secs(60);
+        let spent = Instant::now();
+        let mut slot = Slot { next: None, spends: vec![(spent, 100)] };
+        let later = spent + window / 3;
+        let (at, hold) = place(&mut slot, later, Duration::ZERO, Some(100), window);
+        let deadline = spent.checked_add(window).unwrap_or(spent);
+        assert!(at >= deadline, "it waits until the original spend ages out");
+        assert!(at.saturating_duration_since(later) < window, "the wait is what remains, not a fresh window");
+        assert!(matches!(hold, Some(Hold::Tokens)));
         // A turn that reports no tokens does not spend the budget.
-        let (quiet, _) = spend("pace-test-tpm-quiet", 0, 1, window, &Stop::default());
-        let (again, _) = spend("pace-test-tpm-quiet", 0, 1, window, &Stop::default());
-        assert!(quiet < window && again < window, "unreported tokens are not a spend");
+        remember("pace-test-tpm-quiet", 0, window);
+        let (quiet, quiet_hold) = book("pace-test-tpm-quiet", Duration::ZERO, Some(1), window);
+        assert!(quiet <= Instant::now() && quiet_hold.is_none(), "unreported tokens are not a spend");
         // Another backend does not wait on this one's tokens.
-        let (other, _) = spend("pace-test-tpm-other", 1, 1, window, &Stop::default());
-        assert!(other < window, "another backend doesn't wait");
+        remember("pace-test-tpm", 100, window);
+        let (other, other_hold) = book("pace-test-tpm-other", Duration::ZERO, Some(1), window);
+        assert!(other <= Instant::now() && other_hold.is_none(), "another backend doesn't wait");
+    }
+
+    /// A full token budget must not let queued requests start together. Their starts stay at
+    /// least the request gap apart, and neither starts before the token hold ends.
+    #[test]
+    fn queued_requests_stay_a_gap_apart_after_a_token_hold() {
+        let window = Duration::from_secs(60);
+        let gap = Duration::from_secs(1);
+        let spent = Instant::now();
+        let mut slot = Slot { next: None, spends: vec![(spent, 100)] };
+        let (first, _) = place(&mut slot, spent + gap, gap, Some(100), window);
+        let (second, _) = place(&mut slot, spent + gap + gap, gap, Some(100), window);
+        let deadline = spent.checked_add(window).unwrap_or(spent);
+        assert!(first >= deadline, "the token hold still applies");
+        assert!(second >= deadline, "the later request waits out the same tokens");
+        assert!(second.saturating_duration_since(first) >= gap, "they start at least a gap apart once the hold ends");
     }
 
     /// A wait long enough to notice names the token limit, as a request wait names its limit.
