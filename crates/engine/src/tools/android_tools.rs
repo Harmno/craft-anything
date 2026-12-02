@@ -390,14 +390,22 @@ fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, To
             "Read the base module of this App Bundle; its other modules (feature modules, configuration splits) are not read here. Native code and assets are counted in the base module only.".into(),
         ));
         pkg.module = Some("base/".into());
-    } else if !z.entries.iter().any(|e| e.name == "AndroidManifest.xml")
-        && let Some((name, base)) = base_of_set(&pkg.input.bytes, &z, &ctx.cancel)?
-    {
-        // A split APK set (.apks, .xapk): read its base APK, the one whose manifest names no split.
-        pkg.warnings.push(format!("read the base APK {name} of this split APK set; other splits (resources, native code, features) are not read here"));
-        pkg.input.bytes = base.into();
-        z = zip::parse(&pkg.input.bytes, 500_000)
-            .map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Couldn't read the base APK's ZIP directory: {e}")))?;
+    } else if !z.entries.iter().any(|e| e.name == "AndroidManifest.xml") {
+        match base_of_set(&pkg.input.bytes, &z, &ctx.cancel)? {
+            SetBase::Found(name, base) => {
+                // A split APK set (.apks, .xapk): read its base APK, the one whose manifest names no split.
+                pkg.warnings.push(format!("read the base APK {name} of this split APK set; other splits (resources, native code, features) are not read here"));
+                pkg.input.bytes = base.into();
+                z = zip::parse(&pkg.input.bytes, 500_000)
+                    .map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Couldn't read the base APK's ZIP directory: {e}")))?;
+            }
+            SetBase::Truncated(total) => {
+                pkg.warnings.push(format!(
+                    "stopped scanning for a base APK after the first {MAX_SET_APKS} of {total} APK entries in the archive; a base APK may still exist beyond the limit"
+                ));
+            }
+            SetBase::NotFound => {}
+        }
     }
     let dex_dir = if pkg.module.is_some() { "base/dex/" } else { "" };
     if want_dex {
@@ -427,15 +435,27 @@ fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, To
 /// Most APKs looked at when finding a set's base.
 const MAX_SET_APKS: usize = 256;
 
-/// The base APK of a split APK set: its name and bytes. `Ok(None)` when the ZIP holds no APK whose
-/// manifest names no split; propagates cancellation.
-fn base_of_set(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::CancelToken) -> Result<Option<(String, Vec<u8>)>, ToolError> {
-    let mut apks: Vec<&zip::ZipEntry> = z.entries.iter().filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".apk")).take(MAX_SET_APKS).collect();
-    // Look at the likely names first; every APK is still checked by its manifest.
+enum SetBase {
+    Found(String, Vec<u8>),
+    NotFound,
+    Truncated(usize),
+}
+
+/// The base APK of a split APK set: its name and bytes. Prioritizes likely base filenames before
+/// applying `MAX_SET_APKS`, distinguishes an exhausted scan from confirmed absence, and propagates
+/// cancellation.
+fn base_of_set(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::CancelToken) -> Result<SetBase, ToolError> {
+    let mut apks: Vec<&zip::ZipEntry> = z.entries.iter().filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".apk")).collect();
+    // Prioritize likely base filenames BEFORE applying the candidate cap so `splits/base-master.apk`
+    // is not crowded out by hundreds of configuration split APKs.
     apks.sort_by_key(|e| {
         let n = e.name.to_ascii_lowercase();
-        !(n.ends_with("base.apk") || n.ends_with("base-master.apk"))
+        let file = n.rsplit('/').next().unwrap_or(n.as_str());
+        !(file == "base.apk" || file == "base-master.apk" || file.ends_with("-master.apk"))
     });
+    let total = apks.len();
+    let truncated = total > MAX_SET_APKS;
+    apks.truncate(MAX_SET_APKS);
     for e in apks {
         cancel.check()?;
         let Ok(inner) = zip::read_entry(bytes, e, MAX_APK) else { continue };
@@ -448,10 +468,10 @@ fn base_of_set(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::CancelToken) -
             _ => false,
         });
         if !is_split {
-            return Ok(Some((e.name.clone(), inner)));
+            return Ok(SetBase::Found(e.name.clone(), inner));
         }
     }
-    Ok(None)
+    Ok(if truncated { SetBase::Truncated(total) } else { SetBase::NotFound })
 }
 
 fn member(pkg: &Pkg, name: &str) -> Option<Result<Vec<u8>, String>> {

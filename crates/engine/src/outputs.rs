@@ -1022,6 +1022,9 @@ pub fn find_debug_apk(app: &Path) -> ApkScan {
                 // `/work/outputs/debug/` cannot turn a release APK into a debug build.
                 let inside = path.strip_prefix(app).unwrap_or(&path).to_string_lossy().replace('\\', "/").to_ascii_lowercase();
                 let rel = format!("/{inside}");
+                if rel.contains("/androidtest/") || name.ends_with("-androidtest.apk") {
+                    continue;
+                }
                 let debug = rel.contains("/outputs/")
                     && (rel.contains("/debug/") || name.contains("debug") || (rel.contains("/flutter-apk/") && name == "app-profile.apk"));
                 // .NET (MAUI) writes bin/Debug/<framework>/<id>-Signed.apk, with an unsigned copy

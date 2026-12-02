@@ -114,6 +114,7 @@ struct WalkParams {
 /// described as one. Errs towards yes.
 fn looks_secret(n: &UiNode) -> bool {
     n.password
+        || n.looks_secret
         || [&n.resource_id, &n.hint, &n.content_desc].iter().any(|v| {
             let v = v.to_lowercase();
             SECRET_WORDS.iter().any(|w| v.contains(w))
@@ -206,6 +207,11 @@ fn manifest(name: Option<&str>, by: Option<&str>, serial: &str, settle_ms: u32, 
     if let (Some(by), Value::Object(m)) = (by, &mut doc) {
         m.insert("by".into(), json!(by));
     }
+    if walk.secret_active
+        && let Value::Object(m) = &mut doc
+    {
+        m.insert("secret_active".into(), json!(true));
+    }
     doc
 }
 
@@ -256,6 +262,7 @@ fn extend_manifest(old: &Value, settle_ms: u32, more: &Walk) -> Value {
         captures: list("captures").into_iter().chain(more.captures.iter().cloned()).collect(),
         stopped: more.stopped.clone(),
         secrets: more.secrets,
+        secret_active: more.secret_active,
     };
     manifest(
         old.get("name").and_then(Value::as_str),
@@ -273,6 +280,59 @@ struct Walk {
     captures: Vec<Value>,
     stopped: Option<Value>,
     secrets: usize,
+    /// True while a secret typed during this walk (or an earlier appended part) may still be
+    /// visible on screen, so screenshots stay suppressed until verified clear.
+    secret_active: bool,
+}
+
+/// Expected screen state at the end of a saved walkthrough before appending new steps.
+struct AppendCheck {
+    package: Option<String>,
+    controls: std::collections::BTreeSet<String>,
+}
+
+/// Load the last saved capture's package and actionable controls so append mode can verify the
+/// device is still on the exact saved screen before dispatching input.
+fn load_append_check(dir: &Path, doc: &Value) -> Result<AppendCheck, ToolError> {
+    let last = doc
+        .get("captures")
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .ok_or_else(|| ToolError::invalid("Cannot append: the saved walkthrough has no last capture to verify screen continuity."))?;
+    let controls_path = saved_file(dir, last, "controls")
+        .ok_or_else(|| ToolError::invalid("Cannot append: the last saved capture has no readable controls file to verify screen continuity."))?;
+    let saved_tree: Value = serde_json::from_slice(&read_capped(&controls_path, MAX_SAVED)?)
+        .map_err(|e| ToolError::invalid(format!("Cannot append: the last saved capture's controls file is not readable JSON: {e}")))?;
+    let package = last.get("package").and_then(Value::as_str).map(str::to_string);
+    let controls = craft_anything_engines::android_walk::controls(&saved_tree);
+    Ok(AppendCheck { package, controls })
+}
+
+/// Verify that `live` matches the saved screen's package and actionable controls.
+fn verify_append_screen(expected: &AppendCheck, live: &UiTree) -> Result<(), ToolError> {
+    let live_pkg = live.nodes.iter().map(|n| n.package.as_str()).find(|s| !s.is_empty());
+    if let Some(pkg) = expected.package.as_deref()
+        && live_pkg != Some(pkg)
+    {
+        return Err(ToolError::invalid(format!(
+            "Cannot append: the walkthrough ended on {pkg}, but the device is now showing {}.",
+            live_pkg.unwrap_or("another screen")
+        ))
+        .with_remediation("Return the device to the saved screen or start a new recording."));
+    }
+    let live_val = serde_json::to_value(live).unwrap_or(Value::Null);
+    let live_controls = craft_anything_engines::android_walk::controls(&live_val);
+    if live_controls != expected.controls {
+        return Err(ToolError::invalid("Cannot append: the device screen's controls no longer match the last saved capture.")
+            .with_remediation("Restore the saved screen on the device or start a new recording."));
+    }
+    Ok(())
+}
+
+/// Whether `tree` proves that no secret or hidden-text field remains visible on screen.
+fn screen_clear_of_secrets(tree: Option<&UiTree>) -> bool {
+    let Some(t) = tree else { return false };
+    !t.incomplete && t.dropped == 0 && !t.nodes.iter().any(|n| looks_secret(n) || n.text_hidden)
 }
 
 /// Send `steps` one by one, capturing the screen before the first and after each but a wait.
@@ -291,17 +351,21 @@ fn walk(
     settle: Duration,
     keep_out: &[bool],
     after: usize,
+    initial_secret_active: bool,
+    append_check: Option<&AppendCheck>,
 ) -> Result<Walk, ToolError> {
     let mut tree: Option<UiTree> = None;
     let mut captures = Vec::new();
+    let mut secret_active = initial_secret_active;
     if after == 0 {
-        captures.push(capture(adb, serial, dir, 0, Value::Null, false, &mut tree)?);
+        captures.push(capture(adb, serial, dir, 0, Value::Null, secret_active, &mut tree)?);
     } else {
         tree = read_screen(adb, serial).ok();
     }
     let mut stopped: Option<Value> = None;
     let mut secrets = 0usize;
     let mut kept = Vec::new();
+    let mut checked_first_shell = append_check.is_none();
     let total = commands.len();
     for (i, (step, command)) in steps.iter().zip(commands).enumerate() {
         if ctx.cancel.is_cancelled() {
@@ -324,6 +388,9 @@ fn walk(
         } else {
             false
         };
+        if secret {
+            secret_active = true;
+        }
         secrets = secrets.saturating_add(usize::from(secret));
         kept.push(recorded(step, secret));
         match command {
@@ -332,6 +399,21 @@ fn walk(
                 continue;
             }
             Command::Shell(line) => {
+                // Re-verify append continuity right before the first shell dispatch so a leading
+                // pause or asynchronous navigation cannot send input to the wrong screen.
+                if !checked_first_shell && let Some(expected) = append_check {
+                    checked_first_shell = true;
+                    match read_screen(adb, serial).and_then(|live| {
+                        verify_append_screen(expected, &live)?;
+                        Ok(live)
+                    }) {
+                        Ok(live) => tree = Some(live),
+                        Err(e) => {
+                            stopped = Some(json!({"at_step": i.saturating_add(1), "reason": e.message}));
+                            break;
+                        }
+                    }
+                }
                 let refused = match adb.shell(serial, line) {
                     Ok(out) => {
                         let said = format!("{}{}", out.stdout_text(), out.stderr_text());
@@ -348,9 +430,22 @@ fn walk(
             }
         }
         std::thread::sleep(settle);
-        captures.push(capture(adb, serial, dir, after.saturating_add(captures.len()), recorded(step, secret), secret, &mut tree)?);
+        // Keep screenshots suppressed after a secret step until a fresh complete control tree
+        // verifies no secret/hidden-text field remains visible on screen.
+        let suppress_now = if secret_active && !secret {
+            let fresh = read_screen(adb, serial).ok();
+            if screen_clear_of_secrets(fresh.as_ref()) {
+                secret_active = false;
+                false
+            } else {
+                true
+            }
+        } else {
+            secret_active
+        };
+        captures.push(capture(adb, serial, dir, after.saturating_add(captures.len()), recorded(step, secret), suppress_now, &mut tree)?);
     }
-    Ok(Walk { steps: kept, captures, stopped, secrets })
+    Ok(Walk { steps: kept, captures, stopped, secrets, secret_active })
 }
 
 fn check_settle(settle_ms: u32) -> Result<Duration, ToolError> {
@@ -409,37 +504,28 @@ fn adb_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let (dir, file, w) = match &earlier {
         Some(doc) => {
             let dir = Path::new(&p.output_directory).to_path_buf();
-            // Verify the device is still on the screen where the earlier recording ended before
-            // sending any appended steps.
-            if let Some(last) = doc.get("captures").and_then(Value::as_array).and_then(|a| a.last()) {
-                let saved_pkg = last.get("package").and_then(Value::as_str);
-                let live = read_screen(&adb, serial).map_err(|e| {
-                    ToolError::new(
-                        ErrorCode::ProgramFailed,
-                        format!("Could not verify that the device is still on the last saved screen before appending: {}", e.message),
-                    )
-                    .with_remediation("Restore the saved screen on the device or start a new recording.")
-                })?;
-                let live_pkg = live.nodes.iter().map(|n| n.package.as_str()).find(|s| !s.is_empty());
-                if let Some(expected) = saved_pkg
-                    && live_pkg != Some(expected)
-                {
-                    return Err(ToolError::invalid(format!(
-                        "Cannot append: the walkthrough ended on {expected}, but the device is now showing {}.",
-                        live_pkg.unwrap_or("another screen")
-                    ))
-                    .with_remediation("Return the device to the saved screen or start a new recording."));
-                }
-            }
+            // Require a readable last saved capture and verify the device's actionable screen
+            // matches it before dispatching any appended steps.
+            let expected = load_append_check(&dir, doc)?;
+            let live = read_screen(&adb, serial).map_err(|e| {
+                ToolError::new(
+                    ErrorCode::ProgramFailed,
+                    format!("Could not verify that the device is still on the last saved screen before appending: {}", e.message),
+                )
+                .with_remediation("Restore the saved screen on the device or start a new recording.")
+            })?;
+            verify_append_screen(&expected, &live)?;
+            let prior_secret = doc.get("secret_active").and_then(Value::as_bool).unwrap_or(false)
+                || doc.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().any(|x| x.get("secret").and_then(Value::as_bool) == Some(true)));
             let after = doc.get("captures").and_then(Value::as_array).map_or(0, Vec::len);
-            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], after)?;
+            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], after, prior_secret, Some(&expected))?;
             let file = write_manifest(&dir, &extend_manifest(doc, settle_ms, &w))?;
             (dir, file, w)
         }
         None => {
             let dir = create_absent_dir(&p.output_directory)?;
             let made = UnlessWritten::new(&dir);
-            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], 0)?;
+            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], 0, false, None)?;
             let file = write_manifest(&dir, &manifest(p.name.as_deref(), p.by.as_deref(), serial, settle_ms, &w))?;
             made.keep();
             (dir, file, w)
@@ -682,12 +768,27 @@ fn compare_capture(old_dir: &Path, old: Option<&Value>, new_dir: &Path, new: &Va
         _ => None,
     };
     let (old_tree, new_tree) = (tree(old_dir, old), tree(new_dir, new));
-    let tree_complete = |t: &Value| t.get("incomplete").and_then(Value::as_bool) != Some(true) && t.get("dropped").and_then(Value::as_u64).unwrap_or(0) == 0;
+    let tree_lim = |t: &Value| -> Option<String> {
+        let incomplete = t.get("incomplete").and_then(Value::as_bool) == Some(true);
+        let dropped = t.get("dropped").and_then(Value::as_u64).unwrap_or(0);
+        match (incomplete, dropped > 0) {
+            (true, true) => Some(format!("incomplete UI dump and {dropped} node(s) dropped")),
+            (true, false) => Some("incomplete UI dump".into()),
+            (false, true) => Some(format!("{dropped} node(s) dropped")),
+            (false, false) => None,
+        }
+    };
+    let left_lim = old_tree.as_ref().map_or_else(|| Some("missing control tree".into()), tree_lim);
+    let right_lim = new_tree.as_ref().map_or_else(|| Some("missing control tree".into()), tree_lim);
+    let (old_complete, new_complete) = (left_lim.is_none(), right_lim.is_none());
+    // Gate additions on the original (left) tree being complete and removals on the replay (right)
+    // tree being complete so a partial tree cannot imply a control was absent.
     let (added, removed, controls_known, controls_complete) = match (&old_tree, &new_tree) {
         (Some(a), Some(b)) => {
-            let complete = tree_complete(a) && tree_complete(b);
             let (a, b) = (control_names(a, !other_app), control_names(b, !other_app));
-            (b.difference(&a).cloned().collect::<Vec<_>>(), a.difference(&b).cloned().collect::<Vec<_>>(), true, complete)
+            let added = if old_complete { b.difference(&a).cloned().collect::<Vec<_>>() } else { Vec::new() };
+            let removed = if new_complete { a.difference(&b).cloned().collect::<Vec<_>>() } else { Vec::new() };
+            (added, removed, true, old_complete && new_complete)
         }
         _ => (vec![], vec![], false, false),
     };
@@ -708,8 +809,15 @@ fn compare_capture(old_dir: &Path, old: Option<&Value>, new_dir: &Path, new: &Va
     };
     let picture_changed = picture.get("difference_fraction").and_then(Value::as_f64).map(|f| f > PICTURE_CHANGE);
     // Unmeasured controls are reported via `controls_compared: false` / `controls_complete: false`
-    // rather than counted as an observed screen difference.
+    // and per-side `limitations` rather than counted as an observed screen difference.
     let changed = (same_app == Some(false) && !other_app) || !added.is_empty() || !removed.is_empty();
+    let mut side_lims = serde_json::Map::new();
+    if let Some(l) = left_lim {
+        side_lims.insert("left".into(), json!(l));
+    }
+    if let Some(r) = right_lim {
+        side_lims.insert("right".into(), json!(r));
+    }
     json!({
         "index": index,
         "original": true,
@@ -721,6 +829,7 @@ fn compare_capture(old_dir: &Path, old: Option<&Value>, new_dir: &Path, new: &Va
         "controls_removed": removed.len(),
         "added": added.iter().take(MAX_LISTED).collect::<Vec<_>>(),
         "removed": removed.iter().take(MAX_LISTED).collect::<Vec<_>>(),
+        "limitations": side_lims,
         "layout_compared": moved.is_some(),
         "layout_changed": moved.as_ref().map(|m| !m.is_empty()),
         "controls_moved": moved.as_ref().map(Vec::len),
@@ -784,7 +893,7 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let dir = create_absent_dir(&p.output_directory)?;
     let made = UnlessWritten::new(&dir);
 
-    let w = walk(ctx, &adb, serial, &dir, &steps, &commands, settle, &kept_out, 0)?;
+    let w = walk(ctx, &adb, serial, &dir, &steps, &commands, settle, &kept_out, 0, false, None)?;
     let old_captures = doc.get("captures").and_then(Value::as_array).cloned().unwrap_or_default();
     let changes: Vec<Value> = w.captures.iter().enumerate().map(|(k, c)| compare_capture(&old_dir, old_captures.get(k), &dir, c, p.other_app)).collect();
     let mut out = manifest(doc.get("name").and_then(Value::as_str), None, serial, settle_ms, &w);
@@ -797,6 +906,17 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
 
     let changed = changes.iter().filter(|c| c["changed"].as_bool() == Some(true)).count();
     let mut lims = vec![Limitation::new("device_changed", "This acted on the device's screen.")];
+    for c in &changes {
+        let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(m) = c.get("limitations").and_then(Value::as_object) {
+            if let Some(left) = m.get("left").and_then(Value::as_str) {
+                lims.push(Limitation::new("left_controls_incomplete", format!("Capture {idx} (left/original): {left}.")));
+            }
+            if let Some(right) = m.get("right").and_then(Value::as_str) {
+                lims.push(Limitation::new("right_controls_incomplete", format!("Capture {idx} (right/replay): {right}.")));
+            }
+        }
+    }
     if !waits_known {
         lims.push(Limitation::new("waits_not_known", "The recording doesn't list its waits (an older file), so they were left out of the replay."));
     }
@@ -878,7 +998,7 @@ mod tests {
 
     #[test]
     fn the_file_says_what_it_is_and_whether_it_finished() {
-        let w = |stopped| Walk { steps: vec![], captures: vec![json!({"index": 0})], stopped, secrets: 0 };
+        let w = |stopped| Walk { steps: vec![], captures: vec![json!({"index": 0})], stopped, secrets: 0, secret_active: false };
         let done = manifest(Some("sign in"), None, "emulator-5554", 1000, &w(None));
         assert!(done.get("by").is_none(), "a field older files don't have is left out unless said");
         assert_eq!(manifest(None, Some("study"), "emulator-5554", 1000, &w(None))["by"], "study");
@@ -929,14 +1049,15 @@ mod tests {
             captures: vec![cap(0, Value::Null), cap(1, tap(1)), cap(2, back.clone())],
             stopped: None,
             secrets: 0,
+            secret_active: false,
         };
         let one_shot = manifest(Some("first screen"), Some("study"), "emulator-5554", 700, &whole);
         // The same walk in three calls: the wait, then the tap, then the back.
-        let first = Walk { steps: vec![wait], captures: vec![cap(0, Value::Null)], stopped: None, secrets: 0 };
+        let first = Walk { steps: vec![wait], captures: vec![cap(0, Value::Null)], stopped: None, secrets: 0, secret_active: false };
         let mut doc = manifest(Some("first screen"), Some("study"), "emulator-5554", 700, &first);
         for (i, step) in [tap(1), back].into_iter().enumerate() {
             appendable(&doc, "emulator-5554", 1).unwrap();
-            let more = Walk { steps: vec![step.clone()], captures: vec![cap(i + 1, step)], stopped: None, secrets: 0 };
+            let more = Walk { steps: vec![step.clone()], captures: vec![cap(i + 1, step)], stopped: None, secrets: 0, secret_active: false };
             doc = extend_manifest(&doc, 700, &more);
         }
         assert_eq!(doc, one_shot);
@@ -965,7 +1086,7 @@ mod tests {
             assert_eq!(refused(&patched(k, v), "emulator-5554", 1), ErrorCode::BadInput, "{k}");
         }
         // A walk that stopped early while being added to says so, and can't be added to again.
-        let cut = Walk { steps: vec![tap(9)], captures: vec![], stopped: Some(json!({"at_step": 1, "reason": "Error: x"})), secrets: 0 };
+        let cut = Walk { steps: vec![tap(9)], captures: vec![], stopped: Some(json!({"at_step": 1, "reason": "Error: x"})), secrets: 0, secret_active: false };
         let stopped = extend_manifest(&one_shot, 700, &cut);
         assert_eq!((stopped["complete"].as_bool(), stopped["steps"].as_array().map(Vec::len)), (Some(false), Some(4)));
         assert_eq!(refused(&stopped, "emulator-5554", 1), ErrorCode::BadInput);

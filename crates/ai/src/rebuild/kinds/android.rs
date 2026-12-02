@@ -148,17 +148,51 @@ fn play_failure(e: &ToolError) -> Option<Vec<Claim>> {
     }
 }
 
-/// The lines of a crash log that are about `package`'s crash, at most 40.
-fn crash_lines(log: &Value, package: &str) -> Vec<String> {
+/// Whether a logcat `Process: <name>, PID: ...` line belongs to `package` (exact match or
+/// `package:<suffix>` subprocess, never `package.other`).
+fn line_matches_package(line: &str, package: &str) -> bool {
+    let Some(after) = line.split("Process: ").nth(1) else { return false };
+    let proc = after.split(',').next().unwrap_or(after).trim();
+    proc == package || proc.strip_prefix(package).is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Extract text and optional `threadtime` timestamp from one `adb_log_read` line entry.
+fn log_entry_text_and_ts(x: &Value) -> Option<(&str, Option<&str>)> {
+    if let Some(s) = x.as_str() {
+        return Some((s, None));
+    }
+    let text = x.get("raw").and_then(Value::as_str).or_else(|| x.get("text").and_then(Value::as_str)).or_else(|| x.get("message").and_then(Value::as_str))?;
+    let ts = x.get("timestamp").and_then(Value::as_str);
+    Some((text, ts))
+}
+
+/// The lines of a crash log that are about `package`'s crash, at most 40. When `after_timestamp`
+/// is given, ignores entries at or before that timestamp so stale crashes from earlier runs are
+/// not attributed to this launch.
+fn crash_lines_since(log: &Value, package: &str, after_timestamp: Option<&str>) -> Vec<String> {
     let lines: Vec<&str> = log
         .get("lines")
         .and_then(Value::as_array)
-        .map(|l| l.iter().filter_map(|x| x.as_str().or_else(|| x.get("text").and_then(Value::as_str))).collect())
+        .map(|l| {
+            l.iter()
+                .filter_map(log_entry_text_and_ts)
+                .filter(|(_, ts)| match (after_timestamp, *ts) {
+                    (Some(cut), Some(t)) => t > cut,
+                    _ => true,
+                })
+                .map(|(text, _)| text)
+                .collect()
+        })
         .unwrap_or_default();
     // The last crash of this package: its "FATAL EXCEPTION" line, else the line naming its process.
-    let process = lines.iter().rposition(|l| l.contains("Process: ") && l.contains(package));
+    let process = lines.iter().rposition(|l| line_matches_package(l, package));
     let start = process.map(|p| lines.iter().take(p + 1).rposition(|l| l.contains("FATAL EXCEPTION")).unwrap_or(p));
     start.map(|s| lines.iter().skip(s).take(40).map(|l| l.to_string()).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn crash_lines(log: &Value, package: &str) -> Vec<String> {
+    crash_lines_since(log, package, None)
 }
 
 /// Where a walkthrough recorded on the original is kept for the screen check (capture/).
@@ -441,10 +475,17 @@ impl Check for InstallCheck {
         };
         // A check never asks which device: the engine's rule for checks names one, or the virtual
         // device to start.
-        let device = match check_pick(&devices) {
-            Pick::Use(device) | Pick::Start(device) => device,
+        let (device, pre_launch_serial) = match check_pick(&devices) {
+            Pick::Use(serial) => (serial.clone(), Some(serial)),
+            Pick::Start(avd) => (avd, None),
             Pick::None(why) => return Ok(unknown(format!("The build wasn't tried on a device: {why}"))),
         };
+        // Record the latest crash-buffer timestamp already on the device before launching so
+        // pre-existing crashes from earlier runs are never reported as this launch's crash.
+        let crash_baseline_ts = pre_launch_serial.as_deref().and_then(|s| {
+            let v = cx.call("adb_log_read", json!({"serial": s, "buffer": "crash", "count": 400})).ok()?.to_json();
+            v.pointer("/result/lines")?.as_array()?.iter().filter_map(|x| x.get("timestamp").and_then(Value::as_str)).next_back().map(str::to_string)
+        });
         // Install and start it as Play does. A virtual device is started without a window and left
         // running, so the person can try the app on it (Play then gives it a window).
         let played = cx.call("project_play", json!({"project": cx.ws.root.display().to_string(), "on": "android", "device": device, "no_window": true}));
@@ -503,7 +544,7 @@ impl Check for InstallCheck {
             let trace = cx
                 .call("adb_log_read", json!({"serial": serial, "buffer": "crash", "count": 400}))
                 .ok()
-                .map(|o| crash_lines(&o.to_json().get("result").cloned().unwrap_or(Value::Null), &package))
+                .map(|o| crash_lines_since(&o.to_json().get("result").cloned().unwrap_or(Value::Null), &package, crash_baseline_ts.as_deref()))
                 .unwrap_or_default();
             if trace.is_empty() {
                 format!(

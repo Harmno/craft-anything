@@ -176,6 +176,20 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
         return Ok(None);
     }
     let (walk, new) = (s.capture.join(ORIGINAL_WALK), s.capture.join(NEW_WALK));
+    let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
+    // Recover a `.prev` baseline left behind by an interrupted promotion before clearing staging
+    // data so a valid prior baseline is never orphaned or deleted.
+    if !walk.exists()
+        && backup.exists()
+        && let Err(e) = std::fs::rename(&backup, &walk)
+    {
+        return skip(
+            io,
+            &format!(
+                "An earlier study's walk backup in capture/{ORIGINAL_WALK}.prev/ couldn't be restored to capture/{ORIGINAL_WALK}/ ({e}); leaving the backup in place so it is not lost."
+            ),
+        );
+    }
     // What a stopped study left: never a walk anything reads.
     if new.exists()
         && let Err(e) = std::fs::remove_dir_all(&new)
@@ -374,25 +388,43 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
         }
     };
 
-    let screens = recorded(new).map_or(0, |doc| captures(&doc).len());
-    // Replace the earlier study's walk recoverably: move the previous baseline aside first, and
-    // restore it if moving the new walk into place fails.
-    let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
+    let new_doc = recorded(new);
+    let screens = new_doc.as_ref().map_or(0, |doc| captures(doc).len());
+    let new_complete =
+        matches!(end, End::Planner(Why::AllTried)) && new_doc.as_ref().is_some_and(|doc| doc.get("complete").and_then(Value::as_bool) == Some(true));
     let had_old = walk.exists();
-    if had_old {
-        if backup.exists() {
-            let _ = std::fs::remove_dir_all(&backup);
-        }
-        if let Err(e) = std::fs::rename(walk, &backup) {
-            return skip(
-                io,
-                &format!("The earlier study's walk in capture/{ORIGINAL_WALK}/ couldn't be moved aside ({e}); the new one is in capture/{NEW_WALK}/."),
-            );
-        }
+    let old_complete = had_old && recorded(walk).is_some_and(|doc| doc.get("complete").and_then(Value::as_bool) == Some(true));
+    // Never let an incomplete new walk silently replace a complete study-owned baseline.
+    if old_complete && !new_complete {
+        let _ = std::fs::remove_dir_all(new);
+        return skip(io, &format!("The new walk ended early because {}, so the earlier complete walk in capture/{ORIGINAL_WALK}/ was kept.", ending(&end)));
+    }
+    // Replace the earlier study's walk recoverably: move the previous baseline aside first, and
+    // restore it if moving the new walk into place fails. Never overwrite or delete an unrecovered
+    // `.prev` backup from an earlier failed promotion.
+    let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
+    if backup.exists() {
+        return skip(
+            io,
+            &format!(
+                "An earlier walk backup already exists at capture/{ORIGINAL_WALK}.prev/; preserving it instead of replacing capture/{ORIGINAL_WALK}/ (the new walk is in capture/{NEW_WALK}/)."
+            ),
+        );
+    }
+    if had_old && let Err(e) = std::fs::rename(walk, &backup) {
+        return skip(
+            io,
+            &format!("The earlier study's walk in capture/{ORIGINAL_WALK}/ couldn't be moved aside ({e}); the new one is in capture/{NEW_WALK}/."),
+        );
     }
     if let Err(e) = std::fs::rename(new, walk) {
-        if had_old {
-            let _ = std::fs::rename(&backup, walk);
+        if had_old && let Err(restore_err) = std::fs::rename(&backup, walk) {
+            return skip(
+                io,
+                &format!(
+                    "The walk couldn't be moved into capture/{ORIGINAL_WALK}/ ({e}) and restoring the previous baseline also failed ({restore_err}); the previous baseline remains in capture/{ORIGINAL_WALK}.prev/ and the new walk is in capture/{NEW_WALK}/."
+                ),
+            );
         }
         return skip(io, &format!("The walk couldn't be moved into capture/{ORIGINAL_WALK}/ ({e}); it is in capture/{NEW_WALK}/."));
     }

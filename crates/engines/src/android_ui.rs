@@ -66,6 +66,11 @@ pub struct UiNode {
     pub scrollable: bool,
     pub selected: bool,
     pub password: bool,
+    /// True when pre-redacted accessibility metadata (`content_desc`, `resource_id`, `hint`)
+    /// matched secret-field keywords (such as PIN or security code), even after `content_desc` is
+    /// redacted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub looks_secret: bool,
     /// A value above was longer than [`MAX_VALUE`] and was cut.
     pub cut: bool,
     /// For a control a person can act on: its own text or description, or else the texts of the
@@ -365,15 +370,15 @@ fn node(id: usize, parent: Option<usize>, depth: usize, attrs: &str) -> UiNode {
         }
     }
     // Attributes come in any order, so the text is decided only once class and `password` are known.
-    // Redact `content_desc` on password fields and on editable fields that contain typed text (apps
-    // often echo typed values into accessibility descriptions), while keeping the accessibility
-    // label on empty non-password fields so secret-field heuristics can still recognise them.
+    // Classify `content_desc` for secret keywords BEFORE unconditionally redacting it on password
+    // and editable fields so populated PIN/code fields stay classified as secret without ever
+    // exposing raw accessibility descriptions (which apps often echo typed text into).
     if n.password || is_editable(&n.class) {
-        let redact_desc = n.password || !text.is_empty();
-        n.text_hidden = !text.is_empty() || (redact_desc && !n.content_desc.is_empty());
-        if redact_desc {
-            n.content_desc.clear();
-        }
+        let desc_lower = n.content_desc.to_lowercase();
+        let desc_secret = crate::android_walk::SECRET_WORDS.iter().any(|w| desc_lower.contains(w));
+        n.looks_secret = n.password || desc_secret;
+        n.text_hidden = !text.is_empty() || !n.content_desc.is_empty();
+        n.content_desc.clear();
     } else {
         n.text = text;
     }
@@ -607,5 +612,23 @@ mod tests {
     fn attributes_that_break_off_leave_the_node_with_what_came_before() {
         let t = parse("<hierarchy><node class=\"A\" text=\"ok\" clickable=true bounds=\"[0,0][1,1]\" /></hierarchy>").unwrap();
         assert_eq!((t.nodes[0].class.as_str(), t.nodes[0].text.as_str(), t.nodes[0].clickable, t.nodes[0].bounds), ("A", "ok", false, None));
+    }
+
+    #[test]
+    fn populated_pin_field_keeps_secret_classification_while_redacting_content_desc() {
+        let dump = format!(
+            "<hierarchy>{}{}</hierarchy>",
+            n("class=\"android.widget.EditText\" password=\"false\" content-desc=\"Security PIN: 4829\" text=\"4829\"", ""),
+            n("class=\"android.widget.EditText\" password=\"false\" content-desc=\"Search: coffee\" text=\"coffee\"", ""),
+        );
+        let t = parse(&dump).unwrap();
+        let pin = &t.nodes[0];
+        assert!(pin.looks_secret, "populated PIN field stays classified as secret");
+        assert!(pin.text.is_empty() && pin.content_desc.is_empty() && pin.label.is_empty() && pin.text_hidden);
+        let search = &t.nodes[1];
+        assert!(!search.looks_secret, "populated ordinary field is not classified as secret");
+        assert!(search.text.is_empty() && search.content_desc.is_empty() && search.label.is_empty() && search.text_hidden);
+        let serialized = serde_json::to_string(&t).unwrap();
+        assert!(!serialized.contains("4829") && !serialized.contains("coffee"));
     }
 }

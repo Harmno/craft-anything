@@ -230,21 +230,33 @@ fn configures(split: &str) -> &'static str {
     }
 }
 
-/// DEX files and native ABIs under `prefix` in an archive.
-fn code_of(z: &zip::ZipArchive, prefix: &str, dex_dir: &str) -> (usize, Vec<String>) {
+/// Most distinct native ABIs reported per bundle part.
+const MAX_ABIS: usize = 64;
+
+/// DEX files and distinct native ABIs under `prefix` in an archive, plus whether the distinct ABI
+/// cap was hit.
+fn code_of(z: &zip::ZipArchive, prefix: &str, dex_dir: &str) -> (usize, Vec<String>, bool) {
     let dex = z
         .entries
         .iter()
         .filter(|e| e.name.strip_prefix(prefix).and_then(|r| r.strip_prefix(dex_dir)).is_some_and(|r| r.ends_with(".dex") && !r.contains('/')))
         .count();
-    let abis: BTreeSet<String> = z
-        .entries
-        .iter()
-        .filter_map(|e| e.name.strip_prefix(prefix)?.strip_prefix("lib/")?.split_once('/').map(|(abi, _)| abi.to_string()))
-        .filter(|a| !a.is_empty())
-        .take(64)
-        .collect();
-    (dex, abis.into_iter().collect())
+    let mut abis: BTreeSet<String> = BTreeSet::new();
+    let mut abis_truncated = false;
+    for e in &z.entries {
+        let Some(abi) = e.name.strip_prefix(prefix).and_then(|r| r.strip_prefix("lib/")).and_then(|r| r.split_once('/')).map(|(abi, _)| abi) else {
+            continue;
+        };
+        if abi.is_empty() || abis.contains(abi) {
+            continue;
+        }
+        if abis.len() >= MAX_ABIS {
+            abis_truncated = true;
+            continue;
+        }
+        abis.insert(abi.to_string());
+    }
+    (dex, abis.into_iter().collect(), abis_truncated)
 }
 
 /// One APK inside a set: its manifest facts and code.
@@ -253,9 +265,9 @@ fn read_apk(bytes: &[u8], file: &str) -> Value {
         Ok(z) => z,
         Err(e) => return json!({"file": file, "error": format!("not a readable APK: {e}")}),
     };
-    let (dex, abis) = code_of(&z, "", "");
+    let (dex, abis, abis_truncated) = code_of(&z, "", "");
     let Some(m) = z.entries.iter().find(|e| e.name == "AndroidManifest.xml") else {
-        return json!({"file": file, "error": "no AndroidManifest.xml", "dex_files": dex, "abis": abis});
+        return json!({"file": file, "error": "no AndroidManifest.xml", "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated});
     };
     let doc = zip::read_entry(bytes, m, MAX_MANIFEST).map_err(|e| e.to_string()).and_then(|b| axml::parse(&b).map_err(|e| e.to_string()));
     match doc {
@@ -265,10 +277,13 @@ fn read_apk(bytes: &[u8], file: &str) -> Value {
                 o.insert("file".into(), json!(file));
                 o.insert("dex_files".into(), json!(dex));
                 o.insert("abis".into(), json!(abis));
+                if abis_truncated {
+                    o.insert("abis_truncated".into(), json!(true));
+                }
             }
             v
         }
-        Err(e) => json!({"file": file, "error": format!("manifest: {e}"), "dex_files": dex, "abis": abis}),
+        Err(e) => json!({"file": file, "error": format!("manifest: {e}"), "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated}),
     }
 }
 
@@ -294,7 +309,7 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
             }
             let name = format!("{module}/manifest/AndroidManifest.xml");
             let prefix = format!("{module}/");
-            let (dex, abis) = code_of(&z, &prefix, "dex/");
+            let (dex, abis, abis_truncated) = code_of(&z, &prefix, "dex/");
             let doc = z
                 .entries
                 .iter()
@@ -310,6 +325,9 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
                 o.insert("module".into(), json!(module));
                 o.insert("dex_files".into(), json!(dex));
                 o.insert("abis".into(), json!(abis));
+                if abis_truncated {
+                    o.insert("abis_truncated".into(), json!(true));
+                }
                 o.insert("assets".into(), json!(z.entries.iter().filter(|e| e.name.starts_with(&format!("{prefix}assets/"))).count()));
                 // In a bundle every module is a split of one app; only `base` is the base.
                 if *module != "base" && o.get("kind").and_then(Value::as_str) == Some("base") {
@@ -350,6 +368,12 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     };
     if truncated {
         lims.push(Limitation::new("truncated", format!("Only the first {MAX_PARTS} parts were read.")));
+    }
+    if parts.iter().any(|p| p.get("abis_truncated").and_then(Value::as_bool) == Some(true)) {
+        lims.push(Limitation::new(
+            "abis_truncated",
+            format!("At least one part had more than {MAX_ABIS} distinct native ABIs; only the first {MAX_ABIS} were kept."),
+        ));
     }
 
     let base = parts.iter().find(|p| p["kind"].as_str() == Some("base"));

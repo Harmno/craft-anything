@@ -383,9 +383,47 @@ fn versioned_magic(w: &[u8], magic: &[u8; 4]) -> bool {
     w.starts_with(magic) && w.get(4..7).is_some_and(|v| v.iter().all(u8::is_ascii_digit)) && w.get(7) == Some(&0)
 }
 
-/// DEX (`dex\n0NN\0`) and CompactDex (`cdexNNN\0`) headers inside `data`.
+/// Validate a candidate standard DEX (`dex\nNNN\0`) or CompactDex (`cdexNNN\0`) header at `off`
+/// and return its declared `file_size` when header size, endian tag and bounds match.
+fn valid_dex_size(data: &[u8], off: usize) -> Option<usize> {
+    let w = data.get(off..off.checked_add(8)?)?;
+    let expected_header = if versioned_magic(w, b"dex\n") {
+        0x70u32
+    } else if versioned_magic(w, b"cdex") {
+        0x7cu32
+    } else {
+        return None;
+    };
+    let file_size = u32_at(data, off.checked_add(32)?)? as usize;
+    let header_size = u32_at(data, off.checked_add(36)?)?;
+    let endian_tag = u32_at(data, off.checked_add(40)?)?;
+    if header_size != expected_header {
+        return None;
+    }
+    if endian_tag != 0x1234_5678 && endian_tag != 0x7856_3412 {
+        return None;
+    }
+    if file_size < expected_header as usize || off.checked_add(file_size)? > data.len() {
+        return None;
+    }
+    Some(file_size)
+}
+
+/// Validated DEX (`dex\n0NN\0`) and CompactDex (`cdexNNN\0`) files inside `data`. Advances past
+/// each validated file's bounds so string literals (such as `"cdex001\0"`) inside a DEX cannot be
+/// double-counted as embedded files.
 fn count_dex(data: &[u8]) -> usize {
-    data.windows(8).filter(|w| versioned_magic(w, b"dex\n") || versioned_magic(w, b"cdex")).take(MAX_DEX).count()
+    let mut count = 0usize;
+    let mut off = 0usize;
+    while off + 8 <= data.len() && count < MAX_DEX {
+        if let Some(size) = valid_dex_size(data, off) {
+            count += 1;
+            off = off.saturating_add(size);
+        } else {
+            off += 1;
+        }
+    }
+    count
 }
 
 fn version_text(b: &[u8]) -> String {
@@ -724,9 +762,23 @@ mod tests {
         [head, body].concat()
     }
 
+    fn fake_dex(magic: &[u8; 8], header_size: u32, extra: &[u8]) -> Vec<u8> {
+        let total = (header_size as usize) + extra.len();
+        let mut d = vec![0u8; header_size as usize];
+        d[0..8].copy_from_slice(magic);
+        d[32..36].copy_from_slice(&(total as u32).to_le_bytes());
+        d[36..40].copy_from_slice(&header_size.to_le_bytes());
+        d[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        d.extend_from_slice(extra);
+        d
+    }
+
     #[test]
     fn a_vdex_says_how_many_dex_files_it_covers_and_holds() {
-        let dex = [b"dex\n039\0".as_slice(), &[0; 8], b"dex\n039\0"].concat();
+        // First DEX carries a literal `cdex001\0` string in its payload; it must not be double-counted.
+        let dex1 = fake_dex(b"dex\n039\0", 0x70, b"literal cdex001\0 inside string pool");
+        let dex2 = fake_dex(b"cdex001\0", 0x7c, &[0; 16]);
+        let dex = [dex1.as_slice(), &[0; 8], dex2.as_slice()].concat();
         let v = parse_vdex(&vdex027(&[(0, &[1, 0, 0, 0, 2, 0, 0, 0]), (1, &dex), (2, b"deps")])).unwrap();
         let ArtFile::Vdex { version, sections, dex_files, embedded_dex, warnings, .. } = v else { panic!() };
         assert_eq!((version.as_str(), sections.len(), dex_files, embedded_dex), ("027", 3, Some(2), 2));
@@ -750,13 +802,13 @@ mod tests {
 
     #[test]
     fn an_old_vdex_header_is_read_by_version() {
-        let dex = [b"dex\n035\0".as_slice(), &[0; 24]].concat();
+        let dex = fake_dex(b"dex\n035\0", 0x70, &[0; 16]);
         let ArtFile::Vdex { old_header, dex_files, embedded_dex, warnings, .. } = parse_vdex(&vdex_old("021", "002", &[7, 8], 40, Some(&dex))).unwrap() else {
             panic!()
         };
         let h = old_header.unwrap();
         assert_eq!((dex_files, embedded_dex, h.verifier_deps_size, h.boot_class_path_checksums_size), (Some(2), 1, 40, Some(0)));
-        assert_eq!(h.dex_section.unwrap().dex_size, 32);
+        assert_eq!(h.dex_section.unwrap().dex_size, dex.len() as u32);
         assert!(warnings.is_empty(), "{warnings:?}");
         // 019 has no boot class path or class loader sizes; "000" means no DEX section.
         let ArtFile::Vdex { old_header, embedded_dex, .. } = parse_vdex(&vdex_old("019", "000", &[7], 0, None)).unwrap() else { panic!() };

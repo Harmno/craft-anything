@@ -1075,7 +1075,10 @@ pub(super) fn screencap(adb: &Adb, serial: &str) -> Result<Vec<u8>, ToolError> {
     if !out.success && out.stdout.is_empty() {
         return Err(exec_error("screencap", &out));
     }
-    if super::web_common::decode_png(&out.stdout).is_err() {
+    if let Err(err) = super::web_common::decode_png(&out.stdout) {
+        if err.code == ErrorCode::OverLimit {
+            return Err(err);
+        }
         return Err(ToolError::new(ErrorCode::GarbledOutput, "The screenshot did not come back as a valid PNG.")
             .with_remediation("Some devices block screen capture; try again or capture it on the device."));
     }

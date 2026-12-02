@@ -90,10 +90,13 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         };
         let dump = adb.shell(serial, &format!("dumpsys package {pkg}"))?;
         let dump_text = dump.stdout_text();
-        let dump_failed = !dump.success && dump_text.trim().is_empty();
+        let dump_err = dump.stderr_text();
         let perms = android_state::parse_permissions(&dump_text, pkg);
-        let installed = if dump_failed {
-            lims.push(Limitation::new("package_dump_failed", format!("The device did not return package details for {pkg}.")));
+        let timed_out = dump_text.contains("DUMP TIMEOUT") || dump_err.contains("DUMP TIMEOUT") || dump_text.contains("Can't find service: package");
+        let has_listing = dump_text.lines().any(|l| matches!(l.trim(), "Packages:" | "Shared users:" | "Activity Resolver Table:" | "Dexopt state:"))
+            || dump_text.contains("Unable to find package:");
+        let installed = if !dump.success || timed_out || (!perms.found && !has_listing) {
+            lims.push(Limitation::new("package_dump_failed", format!("The device did not return a complete package listing for {pkg}.")));
             None
         } else {
             if !perms.found {
@@ -104,9 +107,13 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         if perms.truncated {
             lims.push(Limitation::new("permissions_truncated", format!("Permissions were cut at {}.", android_state::MAX_PERMISSIONS)));
         }
-        let runtime_denied: Vec<&str> =
-            perms.held.iter().filter(|x| x.kind == PermissionKind::Runtime && x.granted == Some(false)).map(|x| x.name.as_str()).collect();
-        let granted = perms.held.iter().filter(|x| x.granted == Some(true)).count();
+        let runtime_denied: Vec<Value> = perms
+            .held
+            .iter()
+            .filter(|x| x.kind == PermissionKind::Runtime && x.granted == Some(false))
+            .map(|x| json!({"permission": x.name, "user": x.user}))
+            .collect();
+        let granted: std::collections::BTreeSet<&str> = perms.held.iter().filter(|x| x.granted == Some(true)).map(|x| x.name.as_str()).collect();
         app = json!({
             "package": pkg,
             "installed": installed,
@@ -116,7 +123,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "tasks": stack.tasks_of(pkg).map(|t| t.id).collect::<Vec<_>>(),
             "requested_permissions": perms.requested,
             "held_permissions": perms.held,
-            "granted_count": granted,
+            "granted_count": granted.len(),
             "runtime_denied": runtime_denied,
         });
     } else {
@@ -129,7 +136,11 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             r.class,
             stack.tasks.len(),
             a.get("package").and_then(Value::as_str).unwrap_or_default(),
-            if a.get("running").and_then(Value::as_bool) == Some(true) { "running" } else { "not running" },
+            match a.get("running").and_then(Value::as_bool) {
+                Some(true) => "running",
+                Some(false) => "not running",
+                None => "running state unknown",
+            },
             a.get("granted_count").and_then(Value::as_u64).unwrap_or(0)
         ),
         (Some(r), _) => format!("{} is on screen; {} task(s).", r.class, stack.tasks.len()),

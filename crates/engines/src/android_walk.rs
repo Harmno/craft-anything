@@ -141,7 +141,7 @@ fn says(n: &Value, words: &[&str]) -> bool {
 
 /// A field a person types into, or one that looks like it holds a secret.
 fn typed_into(n: &Value) -> bool {
-    is_editable(text(n, "class")) || flag(n, "password") || flag(n, "text_hidden") || says(n, SECRET_WORDS)
+    is_editable(text(n, "class")) || flag(n, "password") || flag(n, "looks_secret") || flag(n, "text_hidden") || says(n, SECRET_WORDS)
 }
 
 /// Where a tap on a control lands: the middle of its bounds, when it has an area on the screen.
@@ -158,26 +158,48 @@ fn centre(n: &Value) -> Option<(u32, u32, i64, i64)> {
     Some((x, y, t, l))
 }
 
+/// Stable identity for one clickable control: uses `resource_id` when present (so rows with
+/// distinct IDs keep the same key across captures even if rows reorder or disable), falling back
+/// to `name(n)` otherwise.
+fn row_identity(n: &Value) -> (String, bool) {
+    let base = name(n);
+    let rid = text(n, "resource_id");
+    if rid.is_empty() { (base, false) } else { (format!("{base} [{rid}]"), true) }
+}
+
+struct Candidates {
+    items: Vec<(String, u32, u32)>,
+    unstable_dups: std::collections::BTreeMap<String, usize>,
+}
+
 /// The controls of a screen a walk may tap, in reading order (top to bottom, then left to right),
-/// each with its key: its kind and label, numbered when several share them (list rows).
-/// Numbering happens before filtering on mutable `enabled` state so disabling one duplicate row
-/// does not renumber the remaining rows onto an already-tried key.
-fn candidates(tree: &Value) -> Vec<(String, u32, u32)> {
-    let mut found: Vec<(i64, i64, String, u32, u32, bool)> = nodes(tree)
+/// each with its key: distinct `resource_id`s keep stable keys; controls sharing both kind/label
+/// and lacking distinct IDs are numbered before filtering on mutable `enabled` state.
+fn candidates_with_duplicates(tree: &Value) -> Candidates {
+    let mut found: Vec<(i64, i64, String, bool, u32, u32, bool)> = nodes(tree)
         .filter(|n| flag(n, "clickable") && !flag(n, "checkable") && !typed_into(n) && !says(n, RISKY_WORDS))
-        .filter_map(|n| centre(n).map(|(x, y, top, left)| (top, left, name(n), x, y, flag(n, "enabled"))))
+        .filter_map(|n| {
+            let (id, has_rid) = row_identity(n);
+            centre(n).map(|(x, y, top, left)| (top, left, id, has_rid, x, y, flag(n, "enabled")))
+        })
         .collect();
     found.sort_by_key(|a| (a.0, a.1));
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    found
-        .into_iter()
-        .filter_map(|(_, _, name, x, y, enabled)| {
-            let n = seen.entry(name.clone()).or_insert(0);
-            *n = n.saturating_add(1);
-            let key = if *n == 1 { name } else { format!("{name} #{n}") };
-            enabled.then_some((key, x, y))
-        })
-        .collect()
+    let mut unstable_dups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut items = Vec::new();
+    for (_, _, id, has_rid, x, y, enabled) in found {
+        let n = seen.entry(id.clone()).or_insert(0);
+        *n = n.saturating_add(1);
+        if !has_rid {
+            *unstable_dups.entry(id.clone()).or_insert(0) += 1;
+        }
+        let key = if *n == 1 { id } else { format!("{id} #{n}") };
+        if enabled {
+            items.push((key, x, y));
+        }
+    }
+    unstable_dups.retain(|_, c| *c > 1);
+    Candidates { items, unstable_dups }
 }
 
 /// The next step. `first` is the capture of the app's first screen and `current` the last one;
@@ -195,7 +217,15 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
     if plan.taps >= MAX_TAPS {
         return Next::Done(Why::TapLimit);
     }
-    let all = candidates(current);
+    let first_cands = candidates_with_duplicates(first);
+    let cur_cands = candidates_with_duplicates(current);
+    // If un-ID'd duplicate controls changed count between captures after we already tried one,
+    // positional `#n` numbering can no longer match rows safely across captures: stop instead of
+    // guessing or falsely reporting `AllTried`.
+    if !plan.tried.is_empty() && first_cands.unstable_dups != cur_cands.unstable_dups {
+        return Next::Done(Why::Lost);
+    }
+    let all = cur_cands.items;
     match all.iter().find(|(key, _, _)| !plan.tried.contains(key)) {
         Some((key, x, y)) => Next::Tap { x: *x, y: *y, key: key.clone() },
         None if all.is_empty() && nodes(current).any(typed_into) => Next::Done(Why::AsksForText),

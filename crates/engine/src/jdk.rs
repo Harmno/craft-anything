@@ -360,4 +360,52 @@ mod tests {
         let found = find_all(&[(d.path().to_path_buf(), 2), (d.path().to_path_buf(), 2)]);
         assert_eq!(found.len(), 1, "{found:?}");
     }
+
+    #[test]
+    fn gradle_wrapper_version_narrows_jdk_range_for_older_wrappers() {
+        let write_wrapper = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        };
+        // Gradle 8.4 caps max to 20 and resets prefer (21) to 17.
+        let d84 = tempfile::tempdir().unwrap();
+        write_wrapper(
+            d84.path(),
+            "gradle/wrapper/gradle-wrapper.properties",
+            "# distributionUrl=https\\://services.gradle.org/distributions/gradle-9.1.0-bin.zip\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.4-bin.zip\n",
+        );
+        assert_eq!(gradle_wrapper_version(d84.path()), Some((8, 4)));
+        let r84 = range_for_dir("gradle", d84.path()).unwrap();
+        assert_eq!((r84.min, r84.max, r84.prefer), (17, 20, 17));
+        // Non-Gradle range name is left unchanged.
+        assert_eq!(range_for_dir("other", d84.path()), range("other"));
+
+        // Gradle 8.5 allows up to 21 and keeps prefer == 21.
+        let d85 = tempfile::tempdir().unwrap();
+        write_wrapper(
+            d85.path(),
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.5-all.zip\n",
+        );
+        assert_eq!(gradle_wrapper_version(d85.path()), Some((8, 5)));
+        let r85 = range_for_dir("gradle", d85.path()).unwrap();
+        assert_eq!((r85.min, r85.max, r85.prefer), (17, 21, 21));
+
+        // Gradle 9.1 leaves the configured range (17..=25, prefer 21) unchanged.
+        let d91 = tempfile::tempdir().unwrap();
+        write_wrapper(
+            d91.path(),
+            "gradle/wrapper/gradle-wrapper.properties",
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-9.1.0-bin.zip\n",
+        );
+        assert_eq!(range_for_dir("gradle", d91.path()), range("gradle"));
+
+        // macOS Android Studio bundled JDK layout (`Android Studio.app/Contents/jbr/Contents/Home`)
+        // sits 5 levels below `/Applications` and is reached with depth 5.
+        let mac = tempfile::tempdir().unwrap();
+        let studio = fake(&mac.path().join("Android Studio.app/Contents/jbr/Contents"), "Home", "21.0.8");
+        let found = find_all(&[(mac.path().to_path_buf(), 5)]);
+        assert_eq!(found, vec![Jdk { home: studio, major: 21 }]);
+    }
 }
