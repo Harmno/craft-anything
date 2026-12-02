@@ -29,11 +29,6 @@ pub struct Toolchain {
     /// A counted line that contains one of these ran nothing (`[no tests to run]`).
     #[serde(default)]
     pub count_skip: Vec<String>,
-    /// A counted line ran nothing when the text from its first ` - ` starts with one of these
-    /// (`XFAIL <id> - [NOTRUN] <reason>`): the marker the runner puts first in the reason, not
-    /// one inside a reason a person wrote. A test id that itself holds ` - ` is not told apart.
-    #[serde(default)]
-    pub count_skip_leading: Vec<String>,
     /// The package.json script that is its tests. Whether there are any is then read from that
     /// file, as what a script prints can be about one it runs, and `no_tests` are whole scripts
     /// that are only placeholders.
@@ -152,10 +147,7 @@ impl Toolchain {
         }
         let mut total = 0u64;
         for line in output.lines().map(str::trim_start) {
-            if !self.count_lines.iter().any(|p| line.starts_with(p.as_str()))
-                || self.count_skip.iter().any(|s| line.contains(s.as_str()))
-                || line.find(" - ").and_then(|at| line.get(at..)).is_some_and(|rest| self.count_skip_leading.iter().any(|s| rest.starts_with(s.as_str())))
-            {
+            if !self.count_lines.iter().any(|p| line.starts_with(p.as_str())) || self.count_skip.iter().any(|s| line.contains(s.as_str())) {
                 continue;
             }
             if self.count_words.is_empty() {

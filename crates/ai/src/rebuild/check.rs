@@ -183,6 +183,14 @@ pub(super) fn own_tests_check(
         Ok((true, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
             Some(why) => Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: {}.", why.trim_end_matches('.')))),
             // The toolchain's own count of executed tests, over the whole run: zero is none ran.
+            // Cargo prints no count for a target with a harness of its own, so zero proves nothing there.
+            None if tool.tests_executed(&out) == Some(0) && tool.name == "Rust" && has_own_harness(app) => Ok((
+                OwnTestsOutcome::NoneFound,
+                format!(
+                    "Tests not confirmed: `{}` exited 0 and its summaries count none, but a target with `harness = false` runs tests that can't be counted.",
+                    tool.test.join(" ")
+                ),
+            )),
             None if tool.tests_executed(&out) == Some(0) => {
                 Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: `{}` exited 0 but executed no tests.", tool.test.join(" "))))
             }
@@ -194,6 +202,34 @@ pub(super) fn own_tests_check(
         },
         Err(e) => step_error("tests", e).map(|(_, note)| (OwnTestsOutcome::Failed, note)),
     }
+}
+
+/// Whether a Cargo manifest in `app` declares a target with `harness = false`. The look is bounded
+/// and does not follow links; a manifest it does not reach leaves the plain zero-test note.
+fn has_own_harness(app: &Path) -> bool {
+    let off = |t: &toml::Value| t.get("harness").and_then(toml::Value::as_bool) == Some(false);
+    let mut stack = vec![(app.to_path_buf(), 0u8)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let manifest = craft_anything_platform::fs::read_file_capped(&dir.join("Cargo.toml"), 1 << 20).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+        if let Some(table) = manifest.and_then(|text| text.parse::<toml::Table>().ok()) {
+            let lib = table.get("lib").is_some_and(off);
+            if lib || ["test", "bin"].iter().any(|k| table.get(*k).and_then(toml::Value::as_array).is_some_and(|a| a.iter().any(off))) {
+                return true;
+            }
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > TEST_SCAN_ENTRIES {
+                return false;
+            }
+            let name = entry.file_name();
+            if depth < TEST_SCAN_DEPTH && entry.file_type().is_ok_and(|t| t.is_dir()) && !matches!(name.to_str(), Some("target" | ".git" | "node_modules")) {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    false
 }
 
 /// The last `n` lines with something on them: where a test run sums up what failed.
@@ -613,9 +649,18 @@ func TestAnswer(t *testing.T) {
         let not_run = "XFAIL test_a.py::test_x - [NOTRUN] later\nXFAIL test_a.py::test_y - [NOTRUN] \n2 xfailed in 0.01s";
         assert_eq!(ran(&py(), not_run), OwnTestsOutcome::NoneFound, "tests that were never run are not run tests");
         assert_eq!(ran(&py(), &format!("{not_run}\nXFAIL test_a.py::test_z\n3 xfailed in 0.01s")), OwnTestsOutcome::Passed, "one that ran is enough");
-        // The marker counts only where pytest puts it, first in the reason: one inside a reason a person wrote belongs to a test that ran.
-        let written = "XFAIL test_a.py::test_x - flaky - [NOTRUN] by design\n1 xfailed in 0.01s";
-        assert_eq!(ran(&py(), written), OwnTestsOutcome::Passed, "an expected failure that ran, whatever its reason says");
+        // A test id that holds " - " puts the marker later in the line (pytest 9.0.3, `ids=["a - b"]`).
+        let split_id = "XFAIL test_a.py::test_x[a - b] - [NOTRUN] later\n1 xfailed in 0.01s";
+        assert_eq!(ran(&py(), split_id), OwnTestsOutcome::NoneFound, "a test that never ran, whatever its id holds");
+        // A Cargo target with its own harness prints no count: say it is unconfirmed, not that none ran.
+        let own_note = || {
+            let test = ["sh", "-c", "printf '%s\\n' \"$1\"", "sh", empty].map(String::from).to_vec();
+            tests(&stacks::Toolchain { test, build: Vec::new(), ..cargo() }).unwrap()
+        };
+        assert!(own_note().1.starts_with("No tests ran"), "libtest only: none ran");
+        std::fs::write(d.path().join("Cargo.toml"), "[[test]]\nname = \"smoke\"\nharness = false\n").unwrap();
+        let (outcome, note) = own_note();
+        assert!(outcome == OwnTestsOutcome::NoneFound && note.starts_with("Tests not confirmed"), "{note}");
         assert_eq!(ran_with(&py(), "FAILED test_a.py::test_x\n1 failed in 0.01s", "1"), OwnTestsOutcome::Failed, "a failing test fails");
         // A package.json with no test script has no suite, unless test files sit unrun beside it.
         let node = tempfile::tempdir().unwrap();

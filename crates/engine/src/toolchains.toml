@@ -32,8 +32,10 @@ build = ["python3", "-m", "compileall", "-q", "-f", "-x", '[\\/](\.?venv|node_mo
 test = ["python3", "-m", "pytest", "-q", "-rpxX", "-p", "no:cacheprovider"]
 # `-rpxX` prints one "PASSED/XFAIL/XPASS <id>" line per test that ran; skipped tests, and a suite that only skips (exit 0), ran none.
 count_lines = ["PASSED ", "XFAIL ", "XPASS "]
-# `xfail(run=False)` is reported as "XFAIL <id> - [NOTRUN] <reason>" and never ran its test.
-count_skip_leading = [" - [NOTRUN]"]
+# `xfail(run=False)` is reported as "XFAIL <id> - [NOTRUN] <reason>" and never ran its test. A test
+# id or a written reason can hold " - " too, so any line with the marker is left out: it can't be
+# told apart, and a run with nothing else counted stays unverified.
+count_skip = [" - [NOTRUN]"]
 no_tests = ["no tests ran", "No module named pytest"]
 local_programs = [".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"]
 windows_program = "python"
