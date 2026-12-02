@@ -2,7 +2,9 @@
 //!
 //! A tokens-per-minute cap counts the tokens a turn reports (input, output and cache). A turn
 //! that reports none does not spend that budget, so a backend which omits usage is not held
-//! back by the token cap. The request cap still applies.
+//! back by the token cap. The request cap still applies. A request that already has a place
+//! looks again before it starts: tokens reported while it waited can hold it until they leave
+//! the window. The gap after it is counted from that actual start.
 
 use crate::model::{ChatModel, Delta, Stop, TurnRequest, TurnResult, Usage};
 use craft_anything_evidence::ToolError;
@@ -15,7 +17,12 @@ use std::time::{Duration, Instant};
 /// recent turns reported. One table for the whole process, so every conversation on a backend
 /// (a crew's workers, a build and a chat) stays inside its limits together.
 struct Slot {
+    /// When the next booking may start. Moved to the previous request's actual start plus the
+    /// gap once that request starts.
     next: Option<Instant>,
+    /// No start before this. Set when a request actually starts, so one that booked earlier
+    /// still waits out a start that slipped.
+    not_before: Option<Instant>,
     spends: Vec<(Instant, u64)>,
 }
 
@@ -85,7 +92,13 @@ fn place(slot: &mut Slot, now: Instant, gap: Duration, cap: Option<u64>, window:
     let mut at = now;
     let mut hold = None;
     if !gap.is_zero() {
-        let rpm = slot.next.map_or(now, |t| t.max(now));
+        let mut rpm = now;
+        if let Some(t) = slot.next {
+            rpm = rpm.max(t);
+        }
+        if let Some(t) = slot.not_before {
+            rpm = rpm.max(t);
+        }
         if rpm > now {
             at = rpm;
             hold = Some(Hold::Requests);
@@ -107,8 +120,56 @@ fn place(slot: &mut Slot, now: Instant, gap: Duration, cap: Option<u64>, window:
 /// Book this request's place and the time it may start.
 fn book(backend: &str, gap: Duration, cap: Option<u64>, window: Duration) -> (Instant, Option<Hold>) {
     let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = slots.entry(backend.to_string()).or_insert(Slot { next: None, spends: Vec::new() });
+    let slot = slots.entry(backend.to_string()).or_insert(empty_slot());
     place(slot, Instant::now(), gap, cap, window)
+}
+
+fn empty_slot() -> Slot {
+    Slot { next: None, not_before: None, spends: Vec::new() }
+}
+
+/// Count the gap from a request's actual start, so a later booking moves with a start that
+/// slipped past the time it had booked.
+fn note_start(slot: &mut Slot, started: Instant, gap: Duration) {
+    if gap.is_zero() {
+        return;
+    }
+    let spaced = started.checked_add(gap).unwrap_or(started);
+    slot.not_before = Some(slot.not_before.map_or(spaced, |t| t.max(spaced)));
+    slot.next = Some(slot.next.map_or(spaced, |t| t.max(spaced)));
+}
+
+/// Look again just before a request starts. Tokens recorded while it waited can push the start
+/// out; once enough of them leave the window, the caller looks once more. Starting records the
+/// gap from this instant.
+fn check_again(slot: &mut Slot, now: Instant, gap: Duration, cap: Option<u64>, window: Duration) -> Result<(), (Instant, Hold)> {
+    let mut at = now;
+    let mut hold = None;
+    if !gap.is_zero()
+        && let Some(floor) = slot.not_before
+        && floor > at
+    {
+        at = floor;
+        hold = Some(Hold::Requests);
+    }
+    if let Some(cap) = cap {
+        let ready = ready_at(&slot.spends, cap, now, window);
+        if ready > at {
+            at = ready;
+            hold = Some(Hold::Tokens);
+        }
+    }
+    if let Some(why) = hold {
+        return Err((at, why));
+    }
+    note_start(slot, now, gap);
+    Ok(())
+}
+
+fn check_backend(backend: &str, now: Instant, gap: Duration, cap: Option<u64>, window: Duration) -> Result<(), (Instant, Hold)> {
+    let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = slots.entry(backend.to_string()).or_insert(empty_slot());
+    check_again(slot, now, gap, cap, window)
 }
 
 fn remember(backend: &str, tokens: u64, window: Duration) {
@@ -116,7 +177,7 @@ fn remember(backend: &str, tokens: u64, window: Duration) {
         return;
     }
     let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = slots.entry(backend.to_string()).or_insert(Slot { next: None, spends: Vec::new() });
+    let slot = slots.entry(backend.to_string()).or_insert(empty_slot());
     let now = Instant::now();
     slot.spends.retain(|(t, _)| now.saturating_duration_since(*t) < window);
     slot.spends.push((now, tokens));
@@ -136,21 +197,35 @@ pub(crate) struct Paced {
 
 impl ChatModel for Paced {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-        let (at, hold) = book(&self.backend, self.gap, self.tokens_per_minute, self.window);
-        // A wait the person would notice is said in the feed, so a paced build doesn't look stuck (#668).
-        let wait = at.saturating_duration_since(Instant::now());
-        if wait >= SAY_WAIT {
-            let text = match hold {
-                Some(Hold::Tokens) => waiting_tokens(&self.backend, wait),
-                _ => waiting_requests(&self.backend, wait),
-            };
-            on_delta(Delta::Status(text));
-        }
-        // A stop ends the wait; the model itself then answers it as it does any stopped turn.
-        while !stop.is_stopped()
-            && let Some(left) = at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
-        {
-            std::thread::sleep(left.min(Duration::from_millis(100)));
+        let (mut at, mut hold) = book(&self.backend, self.gap, self.tokens_per_minute, self.window);
+        // A booked start can be too early once a turn reports tokens while this request waits.
+        // Each pass waits, then looks again, until the window is clear or the person stops.
+        loop {
+            // A wait the person would notice is said in the feed, so a paced build doesn't look stuck (#668).
+            let wait = at.saturating_duration_since(Instant::now());
+            if wait >= SAY_WAIT {
+                let text = match hold {
+                    Some(Hold::Tokens) => waiting_tokens(&self.backend, wait),
+                    _ => waiting_requests(&self.backend, wait),
+                };
+                on_delta(Delta::Status(text));
+            }
+            // A stop ends the wait; the model itself then answers it as it does any stopped turn.
+            while !stop.is_stopped()
+                && let Some(left) = at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            {
+                std::thread::sleep(left.min(Duration::from_millis(100)));
+            }
+            if stop.is_stopped() {
+                break;
+            }
+            match check_backend(&self.backend, Instant::now(), self.gap, self.tokens_per_minute, self.window) {
+                Ok(()) => break,
+                Err((later, why)) => {
+                    at = later;
+                    hold = Some(why);
+                }
+            }
         }
         let result = self.inner.turn(req, on_delta, stop)?;
         if self.tokens_per_minute.is_some() {
@@ -299,7 +374,7 @@ mod tests {
     fn a_spent_token_budget_waits_until_the_window_frees() {
         let window = Duration::from_secs(60);
         let spent = Instant::now();
-        let mut slot = Slot { next: None, spends: vec![(spent, 100)] };
+        let mut slot = Slot { next: None, not_before: None, spends: vec![(spent, 100)] };
         let later = spent + window / 3;
         let (at, hold) = place(&mut slot, later, Duration::ZERO, Some(100), window);
         let deadline = spent.checked_add(window).unwrap_or(spent);
@@ -323,13 +398,44 @@ mod tests {
         let window = Duration::from_secs(60);
         let gap = Duration::from_secs(1);
         let spent = Instant::now();
-        let mut slot = Slot { next: None, spends: vec![(spent, 100)] };
+        let mut slot = Slot { next: None, not_before: None, spends: vec![(spent, 100)] };
         let (first, _) = place(&mut slot, spent + gap, gap, Some(100), window);
         let (second, _) = place(&mut slot, spent + gap + gap, gap, Some(100), window);
         let deadline = spent.checked_add(window).unwrap_or(spent);
         assert!(first >= deadline, "the token hold still applies");
         assert!(second >= deadline, "the later request waits out the same tokens");
         assert!(second.saturating_duration_since(first) >= gap, "they start at least a gap apart once the hold ends");
+    }
+
+    /// Tokens reported after a request has booked its place still hold it. The next booking then
+    /// takes its gap from the later actual start.
+    #[test]
+    fn a_queued_request_rechecks_tokens_reported_after_it_booked() {
+        let window = Duration::from_secs(60);
+        let gap = Duration::from_secs(10);
+        let cap = 100;
+        let t0 = Instant::now();
+        let mut slot = Slot { next: None, not_before: None, spends: vec![(t0, cap)] };
+        let (a_at, _) = place(&mut slot, t0, gap, Some(cap), window);
+        let (b_at, _) = place(&mut slot, t0, gap, Some(cap), window);
+        assert!(b_at.saturating_duration_since(a_at) >= gap, "B is queued a gap after A");
+        // A starts when it booked, once the earlier spend has left the window, and reports a full cap.
+        assert!(matches!(check_again(&mut slot, a_at, gap, Some(cap), window), Ok(())), "A starts at its booked time");
+        let reported = a_at + Duration::from_secs(1);
+        assert!(reported < b_at && b_at.saturating_duration_since(reported) < window, "the new spend is still in the window at B's booked start");
+        slot.spends.push((reported, cap));
+        let (b_actual, b_hold) = match check_again(&mut slot, b_at, gap, Some(cap), window) {
+            Err(wait) => wait,
+            Ok(()) => panic!("B starts while tokens reported after it booked still fill the cap"),
+        };
+        let deadline = reported.checked_add(window).unwrap_or(reported);
+        assert!(b_actual >= deadline, "B waits until that spend leaves the window");
+        assert!(b_actual > b_at, "that is later than the start B booked");
+        assert!(matches!(b_hold, Hold::Tokens), "the token limit is what holds B");
+        assert!(b_actual.saturating_duration_since(b_at) >= SAY_WAIT, "a wait this long is said in the feed");
+        assert!(matches!(check_again(&mut slot, b_actual, gap, Some(cap), window), Ok(())), "B starts once the spend has left the window");
+        let (later, _) = place(&mut slot, b_actual, gap, Some(cap), window);
+        assert!(later.saturating_duration_since(b_actual) >= gap, "a later booking is a gap after the actual start");
     }
 
     /// A wait long enough to notice names the token limit, as a request wait names its limit.
