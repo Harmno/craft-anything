@@ -716,6 +716,7 @@ mod tests {
         std::fs::write(&helper, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let me = std::fs::metadata(&helper).unwrap().uid();
+        let shared = std::fs::canonicalize(&shared).unwrap();
         assert!(
             matches!(trusted_helper_as(&helper, Some(me)), Err(HelperRefusal::GroupWritableFolder(p)) if p == shared),
             "a folder anyone can write holds it"

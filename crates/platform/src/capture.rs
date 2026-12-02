@@ -1500,7 +1500,9 @@ mod tests {
     /// The reason the result records names the check that refused the helper, not a generic
     /// "could be replaced": the person can see whether an owner, a permission or the account
     /// lookup is what to change.
-    #[cfg(unix)]
+    // The reason under test is the account lookup's, which only Linux has; on macOS
+    // `effective_uid` is `None` and the account reason is recorded instead.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_recorded_reason_names_the_check_that_refused_the_helper() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1508,6 +1510,7 @@ mod tests {
             return;
         }
         let dir = tempfile::Builder::new().prefix("craft-capture-").tempdir_in("/tmp").unwrap();
+        let dir_path = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let helper = dir.path().join("bwrap");
         std::fs::write(&helper, "#!/bin/sh\nexit 99\n").unwrap();
@@ -1529,7 +1532,7 @@ mod tests {
         };
         let cap = capture_with(spec, no_cancel(), Some(helper)).unwrap();
         let reason = cap.manifest.sandbox.reason.unwrap_or_default();
-        assert!(reason.contains(&dir.path().display().to_string()), "names the folder that failed the check: {reason}");
+        assert!(reason.contains(&dir_path.display().to_string()), "names the folder that failed the check: {reason}");
         assert!(reason.contains("writable by its group"), "names the permission check: {reason}");
         assert!(!reason.contains("could be replaced by another user"), "not the old generic wording: {reason}");
     }
