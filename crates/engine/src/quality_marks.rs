@@ -585,28 +585,36 @@ pub fn propose(
 ) -> Result<Proposal, ToolError> {
     let mut marks = current.clone();
     let mut changes = Vec::new();
-    // Marks being added count too: a new scope must not share a value with an existing one. Only an
-    // addition that the loop below will not turn down for its id, its scope or the limit counts, in
-    // the order the loop takes them; one that is turned down adds nothing, so it must not stop
-    // valid operations on the same measure. (One the measurement later cannot read still counts:
-    // whether it can be read depends on this very check.)
-    let mut taken: std::collections::BTreeSet<&str> = current.marks.iter().map(|m| m.id.as_str()).collect();
+    // Each addition is admitted or turned down once, in order, and the loop below follows this list,
+    // so the marks that guard shared values are exactly the ones that can be added. One turned down
+    // for its id, its scope or the limit adds nothing, so it must not stop valid operations. One the
+    // measurement later cannot read keeps its id and its place: whether it can be read depends on
+    // this very check.
+    let mut taken: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut room = MAX_MARKS.saturating_sub(current.marks.len());
-    let added: Vec<(Measure, Vec<String>)> = adds
+    let admitted: Vec<Result<Vec<String>, String>> = adds
         .iter()
-        .filter_map(|a| {
-            if !valid_id(&a.id) || taken.contains(a.id.as_str()) || room == 0 {
-                return None;
+        .map(|a| {
+            if !valid_id(&a.id) {
+                return Err("the id must be lower-case letters, digits, - and _, at most 64".into());
             }
-            let scope = normalize_scope(a.measure, &a.scope).ok()?;
+            if current.marks.iter().any(|m| m.id == a.id) {
+                return Err("a mark with this id exists; a different scope or measurement needs a new id".into());
+            }
+            if taken.contains(a.id.as_str()) {
+                return Err("an earlier addition in this run has this id".into());
+            }
+            if room == 0 {
+                return Err(format!("there is no room: at most {MAX_MARKS} marks, counting the additions before this one"));
+            }
+            let scope = normalize_scope(a.measure, &a.scope)?;
             taken.insert(a.id.as_str());
             room -= 1;
-            Some((a.measure, scope))
+            Ok(scope)
         })
         .collect();
-    let conflicts = |m: Measure| {
-        shared_input_conflict(m, current.marks.iter().map(|x| (x.measure, x.scope.as_slice())).chain(added.iter().map(|(m, s)| (*m, s.as_slice()))))
-    };
+    let added = || adds.iter().zip(&admitted).filter_map(|(a, s)| s.as_ref().ok().map(|s| (a.measure, s.as_slice())));
+    let conflicts = |m: Measure| shared_input_conflict(m, current.marks.iter().map(|x| (x.measure, x.scope.as_slice())).chain(added()));
     let (warnings, coverage) = (conflicts(Measure::Warnings), conflicts(Measure::CoveragePercent));
     let read = |m: &Mark| {
         if (m.measure == Measure::Warnings && warnings) || (m.measure == Measure::CoveragePercent && coverage) {
@@ -626,24 +634,12 @@ pub fn propose(
             m.value = v;
         }
     }
-    for a in adds {
+    for (a, admission) in adds.iter().zip(&admitted) {
         let refuse = |why: String| Change { id: a.id.clone(), action: Action::Refused, from: None, to: None, detail: why };
-        if !valid_id(&a.id) {
-            changes.push(refuse("the id must be lower-case letters, digits, - and _, at most 64".into()));
-            continue;
-        }
-        if marks.marks.iter().any(|m| m.id == a.id) {
-            changes.push(refuse("a mark with this id exists; a different scope or measurement needs a new id".into()));
-            continue;
-        }
-        if marks.marks.len() >= MAX_MARKS {
-            changes.push(refuse(format!("there are already {MAX_MARKS} marks")));
-            continue;
-        }
-        let scope = match normalize_scope(a.measure, &a.scope) {
-            Ok(s) => s,
+        let scope = match admission {
+            Ok(s) => s.clone(),
             Err(why) => {
-                changes.push(refuse(why));
+                changes.push(refuse(why.clone()));
                 continue;
             }
         };

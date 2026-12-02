@@ -59,6 +59,58 @@ fn an_approved_tighten_cannot_run_while_another_holds_the_marks() {
     assert_eq!(run(project_quality_tighten, params(true)).unwrap()["written"], true);
 }
 
+const HOLDER_ROOT: &str = "CRAFT_TEST_MARKS_ROOT";
+
+fn wait_for(path: &std::path::Path) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() {
+        assert!(std::time::Instant::now() < end, "{} never appeared", path.display());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The other process of the test below: takes the lock, saves a stricter mark and holds the lock
+/// until told to go. Does nothing in an ordinary test run.
+#[test]
+fn marks_holder_child() {
+    let Some(root) = std::env::var_os(HOLDER_ROOT).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let _lock = marks::lock(&root).unwrap();
+    let mut stored = marks::load(&root).unwrap().unwrap();
+    stored.marks[0].value = 1.0;
+    marks::save(&root, &stored).unwrap();
+    std::fs::write(root.join("held"), "").unwrap();
+    wait_for(&root.join("release"));
+}
+
+#[test]
+fn another_processes_stricter_mark_survives_a_competing_approved_run() {
+    let (_d, ws) = project();
+    let add = json!({"id": "size", "measure": "lines", "scope": ["app/src"]});
+    run(project_quality_tighten, json!({"project": ws.root, "add": [add], "approve": true})).unwrap();
+    // This run would tighten 3 lines to 2; the other process tightens to 1 first.
+    std::fs::write(ws.root.join("app/src/a.rs"), "1\n2\n").unwrap();
+    let root = ws.root.clone();
+    let child = std::thread::spawn(move || {
+        craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tools::quality_tools::tests::marks_holder_child", "--test-threads=1"])
+            .env(HOLDER_ROOT, root)
+            .timeout(std::time::Duration::from_secs(60))
+            .stdout_cap(64 * 1024)
+            .stderr_cap(64 * 1024)
+            .run_checked()
+    });
+    wait_for(&ws.root.join("held"));
+    let competing = run(project_quality_tighten, json!({"project": ws.root, "approve": true}));
+    std::fs::write(ws.root.join("release"), "").unwrap();
+    child.join().unwrap().unwrap();
+    assert_eq!(competing.unwrap_err().code, ErrorCode::TimedOut);
+    // After it, the same run reads the stricter mark and cannot loosen it.
+    run(project_quality_tighten, json!({"project": ws.root, "approve": true})).unwrap();
+    assert_eq!(marks::load(&ws.root).unwrap().unwrap().marks[0].value, 1.0);
+}
+
 #[test]
 fn check_says_could_not_run_when_a_needed_input_is_missing_and_errors_without_marks() {
     let (_d, ws) = project();

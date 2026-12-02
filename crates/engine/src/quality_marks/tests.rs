@@ -380,6 +380,28 @@ fn an_addition_turned_down_for_the_limit_does_not_hold_back_valid_marks() {
 }
 
 #[test]
+fn an_addition_that_cannot_be_read_keeps_its_place_and_its_id() {
+    let root = tempfile::tempdir().unwrap();
+    let given = Inputs { warnings: Some(0), ..inputs() };
+    let read = |m: &Mark| measure(root.path(), m, &given, &CancelToken::default());
+    let unreadable = |id: &str| NewMark { id: id.into(), measure: Measure::Lines, scope: vec!["missing".into()] };
+    let add = |id: &str| NewMark { id: id.into(), measure: Measure::Warnings, scope: vec!["server".into()] };
+    let client = mark("client", Measure::Warnings, &["client"], 5.0);
+    // The last place, then the same new id: in both, the later warnings scope is turned down, so the
+    // one warning count still stands for `client` alone and no second scope starts from it.
+    let mut marks = vec![client.clone()];
+    marks.extend((1..MAX_MARKS - 1).map(|i| mark(&format!("m{i}"), Measure::Lines, &["a"], 1.0)));
+    let full_but_one = QualityMarks { version: MARKS_VERSION, marks };
+    for (current, adds) in [(full_but_one, [unreadable("size"), add("server")]), (current(client), [unreadable("twice"), add("twice")])] {
+        let p = propose(&current, &adds, &[], &read, day("2026-06-01")).unwrap();
+        let tightened = p.changes.iter().find(|c| c.id == "client").unwrap();
+        assert_eq!((tightened.action, tightened.to), (Action::Tightened, Some(0.0)), "{:?}", p.changes);
+        assert!(p.changes.iter().all(|c| c.action != Action::Added), "{:?}", p.changes);
+        assert_eq!(p.marks.marks.len(), current.marks.len());
+    }
+}
+
+#[test]
 fn the_entry_budget_stops_a_wide_folder_exactly_at_its_limit() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("wide");
