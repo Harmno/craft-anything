@@ -427,6 +427,18 @@ fn a_windows_console_program_is_studied_but_started_only_on_windows() {
     assert!(!study::may_start(folder), "a folder is never started");
 }
 
+/// A Windows game picked on Linux or macOS has its window pictured through Wine, when Wine is
+/// there; it is never run as a console program, which starts it directly.
+#[test]
+fn a_windows_game_is_pictured_where_wine_can_start_it() {
+    let d = tempfile::tempdir().unwrap();
+    let game = d.path().join("Game.exe");
+    std::fs::write(&game, craft_anything_testkit::pe64_subsystem(2)).unwrap();
+    assert_eq!(study::may_picture(&game), craft_anything_platform::wine::can_start_windows_programs());
+    assert_eq!(study::may_start(&game), cfg!(windows), "console runs stay where Windows programs run");
+    assert!(!study::may_picture(d.path()), "a folder is never started");
+}
+
 #[test]
 fn a_mac_app_bundle_is_studied_through_the_program_it_names() {
     let d = tempfile::tempdir().unwrap();

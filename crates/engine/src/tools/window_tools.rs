@@ -30,7 +30,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "native_window_capture",
         title: "Picture a program's window",
-        summary: "Start a program (an app or a game), wait for its window, take a picture of it and close the program (Windows, macOS, and Linux with an X display). Optionally save the PNG to `output`, and the UI tree of its windows (as runtime_ui_read reads it; Windows and macOS) to `ui_tree` as JSON. It runs the program, so it needs consent.",
+        summary: "Start a program (an app or a game), wait for its window, take a picture of it and close the program (Windows, macOS, and Linux with an X display; a Windows program on Linux or macOS starts through Wine when it is installed). Optionally save the PNG to `output`, and the UI tree of its windows (as runtime_ui_read reads it; Windows and macOS) to `ui_tree` as JSON. It runs the program, so it needs consent.",
         beginner: "Opens a program for a few seconds and takes a picture of its window.",
         toolset: Toolset::Runtime,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::WRITES_FILESYSTEM).union(Effects::MUTATES_SESSION),
@@ -87,7 +87,20 @@ fn native_window_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let dir = p.working_directory.unwrap_or_else(|| p.program.parent().map(PathBuf::from).unwrap_or_default());
     let cancel = ctx.cancel.clone();
     ctx.report(None, format!("Starting {} for {} s…", p.program.display(), wait.as_secs()));
-    let mut running = Process::new(&p.program)
+    // A Windows program off Windows starts through Wine, when it's installed.
+    let wine = craft_anything_platform::wine::runner_for(&p.program);
+    if wine.is_none() && !cfg!(windows) && craft_anything_platform::wine::is_windows_program(&p.program) {
+        return Err(ToolError::new(
+            ErrorCode::EngineMissing,
+            format!("{} is a Windows program, and Wine isn't installed to start it here.", p.program.display()),
+        )
+        .with_remediation("Install Wine (the `wine` command), or picture it on Windows."));
+    }
+    let launch = match &wine {
+        Some(wine) => Process::new(wine).arg(&p.program),
+        None => Process::new(&p.program),
+    };
+    let mut running = launch
         .args(&p.args)
         .cwd(&dir)
         .timeout(wait + Duration::from_secs(60))
@@ -169,6 +182,9 @@ fn native_window_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             }
             _ => {}
         }
+    }
+    if let (Some(wine), Some(o)) = (&wine, result.as_object_mut()) {
+        o.insert("started_with".into(), json!(wine.display().to_string()));
     }
     let mut b =
         EvidenceBuilder::new("native_window_capture", Subject { kind: "program".into(), sha256: None, name: name.clone() }, super::artifact_tools::env(ctx))
