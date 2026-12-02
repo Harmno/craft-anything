@@ -33,8 +33,8 @@ pub struct Toolchain {
     /// result: FAILED`). None given: a failing exit is never read as a failing test.
     #[serde(default)]
     pub fail_lines: Vec<String>,
-    /// Text that says a test run never got to run its tests (the code or the harness didn't
-    /// build), so a failing exit says nothing about them.
+    /// A line of a test run's error output that starts with one of these says it never got to run
+    /// its tests (the code or the harness didn't build), so a failing exit says nothing about them.
     #[serde(default)]
     pub broken_text: Vec<String>,
     /// The package.json script that is its tests. Whether there are any is then read from that
@@ -179,9 +179,10 @@ impl Toolchain {
         output.lines().map(str::trim_start).any(|l| self.fail_lines.iter().any(|p| l.starts_with(p.as_str())))
     }
 
-    /// Whether `output` says the tests didn't build or the harness didn't start.
-    pub fn shows_broken_tests(&self, output: &str) -> bool {
-        self.broken_text.iter().any(|b| output.contains(b.as_str()))
+    /// Whether `errors`, the run's standard error, says the tests didn't build or the harness
+    /// didn't start. Test messages are not read here: libtest prints them to standard output.
+    pub fn shows_broken_tests(&self, errors: &str) -> bool {
+        errors.lines().map(str::trim_start).any(|l| self.broken_text.iter().any(|b| l.starts_with(b.as_str())))
     }
 
     /// Whether one of the files that name it is in `dir`.

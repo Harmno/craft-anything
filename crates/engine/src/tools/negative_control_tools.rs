@@ -6,7 +6,7 @@
 //! no longer builds, a timeout) is "could not run", which is never counted as covered. Ids follow
 //! docs/tool-ids.md.
 
-use super::artifact_tools::fresh_temp_dir;
+use super::artifact_tools::fresh_dir_in;
 use super::interaction_tools::{inbox, workspace_of};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::toolchains::{self, Toolchain};
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "build_check_negative_control",
         title: "Prove the tests can fail",
-        summary: "Show the project's own tests can fail: copy the project, run its tests on the copy (they must pass), change one piece of text in one file of the copy, and run them again. Reports `caught` (the tests failed, so they guard that text), `not_caught` (they still passed: the check has no teeth for it) or `could_not_run` (with the reason: no tests, a failing baseline, a change that did nothing or broke the build, a timeout…), which is never coverage. Rust, Go and Python test counts are recognized; only Rust failure output can establish `caught`. Node.js scripts cannot produce a test verdict. The project itself is never touched, and the result says whether it was verified unchanged.",
+        summary: "Show the project's own tests can fail: copy the project, run its tests on the copy (they must pass), change one piece of text in one file of the copy, and run them again. Reports `caught` (the tests failed, so they guard that text), `not_caught` (they still passed: the check has no teeth for it) or `could_not_run` (with the reason: no tests, a failing baseline, a change that did nothing or broke the build, a timeout…), which is never coverage. Rust, Go and Python test counts are recognized; only Rust failure output can establish `caught`. Node.js scripts cannot produce a test verdict. The project itself is never touched, and the result says whether it was verified unchanged. The tests run with no network, the host read-only and `/run` hidden; a Unix socket elsewhere on the host can still be connected to.",
         beginner: "Checks that the project's tests really notice a deliberate break.",
         toolset: Toolset::Build,
         effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
@@ -79,6 +79,8 @@ struct Step {
     passed: bool,
     /// The end of its output, where a summary is.
     text: String,
+    /// The end of its error output alone, where build diagnostics are.
+    errors: String,
     tail: String,
 }
 
@@ -194,6 +196,10 @@ fn no_sandbox() -> Fail {
 /// never depends on one, and nothing they run can send the project anywhere.
 fn sandbox_args(read_only: &[PathBuf]) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["--ro-bind", "/", "/", "--unshare-net", "--die-with-parent"].iter().map(OsString::from).collect();
+    // A read-only mount does not stop a connection to a socket in it, and the host's services
+    // (D-Bus, container engines, the user's session) listen under /run: hide it. Before the
+    // paths below, so a project kept there is still mounted.
+    args.extend(["--tmpfs".into(), "/run".into()]);
     for path in read_only {
         args.extend(["--ro-bind".into(), path.into(), path.into()]);
     }
@@ -244,12 +250,18 @@ fn negative_control_in(app: &Path, p: &NegativeControlParams, cancel: &CancelTok
             ("could_not_run", Some("live_tree_changed"), Some("The project's files changed while the control ran, so its result can't be trusted.".to_string()))
         }
         (Ok(verdict), Some(true), _) => (verdict, None, None),
-        // Not two fingerprints that differ: the second one could not be taken.
-        (Ok(_), None, why) => (
-            "could_not_run",
-            Some("live_tree_unverified"),
-            Some(format!("The project could not be read again after the control ran, so it isn't known to be unchanged: {}", why.unwrap_or_default())),
-        ),
+        // Not two fingerprints that differ: the second one could not be taken. How the run itself
+        // ended is kept as a detail here too.
+        (result @ Ok(_), None, why) | (result, None, why @ Some(_)) => {
+            if let Err(Fail::Could(step_reason, step_why)) = result {
+                report["step_failure"] = json!({"reason": step_reason, "why": step_why});
+            }
+            (
+                "could_not_run",
+                Some("live_tree_unverified"),
+                Some(format!("The project could not be read again after the control ran, so it isn't known to be unchanged: {}", why.unwrap_or_default())),
+            )
+        }
         (Err(Fail::Could(reason, why)), _, _) => ("could_not_run", Some(reason), Some(why)),
         (Err(Fail::Tool(e)), _, _) => return Err(e),
     };
@@ -291,7 +303,7 @@ fn run_control(
     }
     let limit = Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, 7200));
     scratch_outside_project(scratch, app)?;
-    let root = fresh_temp_dir("craft-anything-control").map_err(|e| could("copy_failed", e.message))?;
+    let root = fresh_dir_in(scratch, "craft-anything-control").map_err(|e| could("copy_failed", e.message))?;
     *copy_dir = Some(root.clone());
     let snapshot = root.join("snapshot");
     copy_tree(&snapshot, entries, cancel)?;
@@ -349,7 +361,7 @@ fn run_control(
     }
     // Only a test seen failing is a catch: a failing exit alone may be the harness, the build or
     // the machine.
-    if tool.shows_broken_tests(&mutated.text) {
+    if tool.shows_broken_tests(&mutated.errors) {
         return Err(could(
             "mutation_breaks_build",
             format!("The tests didn't build or start after the change, so they failed without checking anything:\n{}", mutated.tail),
@@ -368,7 +380,9 @@ fn run_control(
 /// repository: copies left there by a failed cleanup would change the live tree.
 fn scratch_outside_project(scratch: &Path, app: &Path) -> Result<(), Fail> {
     let at = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let scratch = at(scratch);
+    let scratch = resolved(scratch).ok_or_else(|| {
+        could("scratch_inside_project", format!("The temporary folder {} can't be resolved. Set TMPDIR to an existing folder.", scratch.display()))
+    })?;
     let mut protected = vec![at(app)];
     protected.extend(git_dirs(app, &mut Budget::new())?.0.iter().map(|d| at(d)));
     match protected.iter().find(|p| scratch.starts_with(p)) {
@@ -382,6 +396,15 @@ fn scratch_outside_project(scratch: &Path, app: &Path) -> Result<(), Fail> {
         )),
         None => Ok(()),
     }
+}
+
+/// Where `path` really is, or would be once made: its deepest existing ancestor resolved, with
+/// the missing rest appended. None when the missing rest has a `..`, which can't be followed yet.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let (real, base) = path.ancestors().find_map(|base| Some((std::fs::canonicalize(base).ok()?, base)))?;
+    let rest = path.strip_prefix(base).ok()?;
+    rest.components().all(|c| matches!(c, Component::Normal(_))).then(|| real.join(rest))
 }
 
 /// Whether the output says no test ran, in the words the toolchain's catalogue lists.
@@ -455,8 +478,9 @@ fn run_step(copy: &Path, tool: &Toolchain, command: &[String], limit: Duration, 
     if matches!(out.code, Some(126 | 127)) {
         return Err(could("runner_missing", format!("`{}` could not be started (exit {}).", command.join(" "), out.code.unwrap_or_default())));
     }
-    let text = format!("{}{}", out.stdout_end_text(), out.stderr_end_text());
-    Ok(Step { code: out.code, passed: out.success, tail: tail(&text), text })
+    let errors = out.stderr_end_text();
+    let text = format!("{}{errors}", out.stdout_end_text());
+    Ok(Step { code: out.code, passed: out.success, tail: tail(&text), text, errors })
 }
 
 fn tail(s: &str) -> String {
@@ -516,6 +540,8 @@ struct Entry {
     rel: PathBuf,
     is_dir: bool,
     len: u64,
+    /// Its permission bits (the nine, not setuid, setgid or sticky); 0 where there are none.
+    mode: u32,
     /// Hash of a file's bytes.
     hash: String,
     /// Where a file is read from: itself, or the file inside the project that a link names.
@@ -576,17 +602,30 @@ fn tree(root: &Path, cancel: &CancelToken, budget: &mut Budget) -> Result<(Vec<E
                 budget.bytes(meta.len())?;
             }
             let hash = if is_dir { String::new() } else { hash_file(&source, meta.len()).map_err(|e| unreadable(&rel, e))? };
-            entries.push(Entry { rel, is_dir, len: meta.len(), hash, source, link });
+            entries.push(Entry { rel, is_dir, len: meta.len(), mode: permission_bits(&meta), hash, source, link });
         }
     }
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
     let mut lines = String::new();
     for e in &entries {
         let link = e.link.as_ref().map(|l| l.display().to_string()).unwrap_or_default();
-        lines.push_str(&format!("{}\0{}\0{}\0{}\0{link}\n", e.rel.display(), u8::from(e.is_dir), e.len, e.hash));
+        lines.push_str(&format!("{}\0{}\0{}\0{:o}\0{}\0{link}\n", e.rel.display(), u8::from(e.is_dir), e.len, e.mode, e.hash));
     }
     lines.push_str(&git_state(root, cancel, budget)?);
     Ok((entries, sha256_hex(lines.as_bytes())))
+}
+
+fn permission_bits(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }
 
 /// The hash of up to `len` bytes of a file.
@@ -734,12 +773,11 @@ fn copy_tree(to: &Path, entries: &[Entry], cancel: &CancelToken) -> Result<(), F
             if copied != e.len || source.read(&mut extra).map_err(|x| fail(&e.source, x))? != 0 || hex::encode(hasher.finalize()) != e.hash {
                 return Err(could("project_changed", format!("{} changed while copying.", e.rel.display())));
             }
-            // Its permission bits (the nine, not setuid, setgid or sticky), so a script a test runs runs in the copy too.
+            // The recorded permission bits, so a script a test runs runs in the copy too.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let mode = source.metadata().map_err(|x| fail(&e.source, x))?.permissions().mode() & 0o777;
-                output.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|x| fail(&target, x))?;
+                output.set_permissions(std::fs::Permissions::from_mode(e.mode)).map_err(|x| fail(&target, x))?;
             }
         }
     }
@@ -1035,8 +1073,8 @@ mod tests {
         if std::env::var_os("CARGO_TARGET_DIR").is_some() {
             return; // a shared target folder is not the copy's own
         }
-        let needs_binary = "        assert!(Path::new(\"target/debug/fixture\").exists());\n";
-        let d = project(&lib(needs_binary).replace("use super::*;", "use super::*;\n    use std::path::Path;"));
+        let needs_binary = format!("        assert!(Path::new(\"target/debug/fixture{}\").exists());\n", std::env::consts::EXE_SUFFIX);
+        let d = project(&lib(&needs_binary).replace("use super::*;", "use super::*;\n    use std::path::Path;"));
         std::fs::write(d.path().join("src/main.rs"), "fn main() {}\n").unwrap();
         let r = control(d.path(), "a + b", "a - b", None);
         assert_eq!(verdict(&r), (Some("caught"), None), "{r}");
@@ -1068,8 +1106,10 @@ mod tests {
         assert_eq!((verdict(&r), r["covered"].as_bool()), ((Some("could_not_run"), Some("scratch_inside_project")), Some(false)), "{r}");
         assert!(r.get("baseline").is_none() && r.get("copied_entries").is_none(), "nothing was copied or run: {r}");
         let elsewhere = tempfile::tempdir().unwrap();
-        let ok = negative_control_in(d.path(), &p, &CancelToken::default(), Isolation::Direct, elsewhere.path()).unwrap();
+        let scratch = elsewhere.path().join("not-made-yet");
+        let ok = negative_control_in(d.path(), &p, &CancelToken::default(), Isolation::Direct, &scratch).unwrap();
         assert_eq!(verdict(&ok), (Some("caught"), None), "{ok}");
+        assert!(scratch.is_dir(), "the copies were made in the folder that was checked");
     }
 
     /// Text that overlaps itself is more than one occurrence, though only one disjoint match fits.
@@ -1166,6 +1206,46 @@ mod tests {
             let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
             let result = tree(dir.path(), &CancelToken::default(), &mut Budget { bytes: MAX_BYTES, entries: 5 });
             assert!(matches!(result, Err(Fail::Could("project_too_large", _))));
+        }
+
+        /// A missing temporary folder under a link into the project would be made in the project.
+        #[test]
+        fn a_missing_scratch_folder_is_resolved_through_its_existing_parent() {
+            let (d, tools) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let link = tools.path().join("link");
+            std::os::unix::fs::symlink(d.path(), &link).unwrap();
+            for inside in [link.join("tmp"), tools.path().join("gone/../link/tmp")] {
+                assert!(matches!(scratch_outside_project(&inside, d.path()), Err(Fail::Could("scratch_inside_project", _))), "{inside:?}");
+            }
+            assert!(scratch_outside_project(&tools.path().join("tmp"), d.path()).is_ok());
+        }
+
+        /// Taking away a helper's execute bit during the run is a change of the project.
+        #[test]
+        fn a_permission_change_in_the_live_tree_is_a_change() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let d = tempfile::tempdir().unwrap();
+            let helper = d.path().join("helper.sh");
+            std::fs::write(&helper, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let chmod = format!(
+                "        std::fs::set_permissions({helper:?}, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644)).unwrap();\n"
+            );
+            std::fs::create_dir(d.path().join("src")).unwrap();
+            std::fs::write(d.path().join("Cargo.toml"), MANIFEST).unwrap();
+            std::fs::write(d.path().join("src/lib.rs"), lib(&chmod)).unwrap();
+            let r = control_direct(d.path(), "a + b", "a - b");
+            assert_eq!(verdict(&r), (Some("could_not_run"), Some("live_tree_changed")), "{r}");
+        }
+
+        /// A test's own words are not a build diagnostic.
+        #[test]
+        fn a_failing_assertion_that_quotes_a_build_error_is_caught() {
+            let d = project(&lib("        assert_eq!(add(1, 1), 2, \"\\nerror: could not compile the fixture\");\n"));
+            // The first assertion still holds after this change, so the one with the message is what fails.
+            let r = control(d.path(), "a + b", "if a == 1 { 0 } else { a + b }", None);
+            assert_eq!(verdict(&r), (Some("caught"), None), "{r}");
+            assert!(r["mutated"]["output_tail"].as_str().is_some_and(|t| t.contains("could not compile the fixture")), "{r}");
         }
 
         /// A failing exit with no test shown failing (here a toolchain whose output we can't read) is
@@ -1290,10 +1370,17 @@ mod tests {
             let r = control_direct(d.path(), "a + b", "a - b");
             assert_eq!(verdict(&r), (Some("could_not_run"), Some("live_tree_unverified")), "{r}");
             assert_eq!(r["live_tree_unchanged"], Value::Null, "{r}");
+            // A run that failed on its own keeps that failure beside the walk's.
+            std::fs::remove_file(&live).unwrap();
+            std::fs::write(&live, "AAAA").unwrap();
+            std::fs::write(d.path().join("src/lib.rs"), lib(&format!("{breaks}        panic!();\n"))).unwrap();
+            let r = control_direct(d.path(), "a + b", "a - b");
+            assert_eq!(verdict(&r), (Some("could_not_run"), Some("live_tree_unverified")), "{r}");
+            assert_eq!(r["step_failure"]["reason"], json!("baseline_failed"), "{r}");
         }
 
-        /// With a real bubblewrap: the host is read-only (so is a repository made after the probe),
-        /// the copy is writable, and the run has no network. Not run where bubblewrap can't be used.
+        /// With a real bubblewrap: the host is read-only (so is a repository the project moves to
+        /// after the probe), /run is hidden, the copy is writable, and the run has no network. Not run where bubblewrap can't be used.
         #[test]
         fn a_real_sandbox_refuses_writes_outside_the_copy_and_has_no_network() {
             let here = std::env::current_dir().unwrap();
@@ -1301,33 +1388,34 @@ mod tests {
             std::fs::create_dir(live.path().join(".git")).unwrap();
             std::fs::write(live.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
             let isolation = Isolation::detect(live.path());
+            // Only now does the project move to another repository, which detection never saw.
+            std::fs::create_dir(late.path().join("repo")).unwrap();
+            std::fs::write(late.path().join("repo/HEAD"), "ref: refs/heads/late\n").unwrap();
+            let old_git = live.path().join("old-git");
+            std::fs::rename(live.path().join(".git"), &old_git).unwrap();
+            std::fs::write(live.path().join(".git"), format!("gitdir: {}\n", late.path().join("repo").display())).unwrap();
             if !matches!(isolation, Isolation::Sandboxed { .. }) {
                 eprintln!("skipped: no usable bubblewrap on this host");
                 return;
             }
             let script = "w() { if ( : > \"$2\" ) 2>/dev/null; then echo allowed > \"$1\"; else echo refused > \"$1\"; fi; }\n\
-                w late \"$1/new\"; w head \"$2\"; w live \"$3/new\"; w mine new\n\
+                w late \"$1/repo/HEAD\"; w head \"$2\"; w live \"$3/new\"; w mine new\n\
+                ls -A /run | wc -l > run\n\
                 echo $(( $(wc -l < /proc/self/net/dev) - 2 )) > net\n";
-            let command: Vec<String> = [
-                "sh",
-                "-c",
-                script,
-                "sh",
-                &late.path().display().to_string(),
-                &live.path().join(".git/HEAD").display().to_string(),
-                &live.path().display().to_string(),
-            ]
-            .map(String::from)
-            .to_vec();
+            let command: Vec<String> =
+                ["sh", "-c", script, "sh", &late.path().display().to_string(), &old_git.join("HEAD").display().to_string(), &live.path().display().to_string()]
+                    .map(String::from)
+                    .to_vec();
             let tool = toolchains::catalogue().iter().find(|t| t.name == "Rust").expect("the table has Rust").clone();
             let step = run_step(copy.path(), &tool, &command, Duration::from_secs(30), &CancelToken::default(), &isolation);
             assert!(step.is_ok_and(|s| s.passed));
             let read = |name: &str| std::fs::read_to_string(copy.path().join(name)).unwrap_or_default().trim().to_string();
             assert_eq!(
-                (read("late"), read("head"), read("live"), read("mine"), read("net")),
-                ("refused".into(), "refused".into(), "refused".into(), "allowed".into(), "1".into())
+                (read("late"), read("head"), read("live"), read("mine"), read("net"), read("run")),
+                ("refused".into(), "refused".into(), "refused".into(), "allowed".into(), "1".into(), "0".into())
             );
-            assert_eq!(std::fs::read_to_string(live.path().join(".git/HEAD")).unwrap(), "ref: refs/heads/main\n");
+            assert_eq!(std::fs::read_to_string(old_git.join("HEAD")).unwrap(), "ref: refs/heads/main\n");
+            assert_eq!(std::fs::read_to_string(late.path().join("repo/HEAD")).unwrap(), "ref: refs/heads/late\n");
         }
 
         /// A link to a file inside the project is copied as that file, so the copy has no link.

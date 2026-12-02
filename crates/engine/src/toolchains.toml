@@ -12,7 +12,7 @@ test = ["cargo", "test", "--quiet"]
 count_lines = ["test result:"]
 count_words = ["passed", "failed"]
 fail_lines = ["test result: FAILED"]
-broken_text = ["could not compile", "error[E", "error: linking with"]
+broken_text = ["error: could not compile", "error[E", "error: linking with"]
 
 [[toolchain]]
 name = "Node.js"
