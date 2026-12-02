@@ -74,7 +74,8 @@ impl TargetKind for GameKind {
     fn detect(&self, cx: &DetectCx) -> Option<u32> {
         // Built with a game engine (the person picked a game on Make): a game whatever its words
         // say ("Clone <its title> 1:1" never says "game").
-        if game::Builder::from_stack(cx.stack).is_some() {
+        // The Rust default is rewritten to the Bevy stack when the build uses it.
+        if game::Builder::from_stack(cx.stack).is_some() || cx.stack == "Bevy" {
             Some(200)
         // Not plain "player": a video or music player is an app (#953).
         } else if says_play(&cx.request)

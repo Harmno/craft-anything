@@ -78,3 +78,9 @@ fn generic_specialization_multiple_type_arguments_decode() {
         "generic specialization <Foundation.URLResourceKey, Any> of Swift.Dictionary.subscript.setter : (A) -> B?"
     );
 }
+
+#[test]
+fn generic_not_re_abstracted_specialization_g_kind_decodes() {
+    assert_eq!(dm("_$s4main3fooyxxFSi_TG5"), "generic not re-abstracted specialization <Swift.Int> of main.foo(A) -> A");
+    assert_eq!(dm("_$s4main3fooyxxFSi_TG5TA"), "partial apply forwarder for generic not re-abstracted specialization <Swift.Int> of main.foo(A) -> A");
+}

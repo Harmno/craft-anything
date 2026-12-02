@@ -266,6 +266,12 @@ request with the next scripted reply, so when the agent began asking the server 
 window before the first chat, that question took the chat's reply. A stand-in says which requests
 it was scripted for and answers anything else as a real server that doesn't know would.
 
+**A test's AIs in the session but not in the hub's file.** The role-save smoke test put its
+backends in the engine session but not in the hub's own config file. A save that ran while a
+frame held the session fell back to that file, dropped the builder and failed the test once in CI.
+When a fixture writes AI settings a worker's `save_config` reads back, save them to the hub too,
+and cover the busy fallback with a deterministic test.
+
 ## Building and running
 
 **A documentation edit rebuilt dependencies in a separate cache.** A sequential review follow-up
@@ -885,6 +891,20 @@ wins, and the builder followed the later, more specific line; the app, the build
 followed the stack picked at the start too. Say that the person's words come first and phrase a
 default as one ("unless their request says otherwise"); let what acts on the result (checks,
 Play, the recorded stack) look at what was built, not at what was planned.
+
+A game default that names only an engine (`--build-with rust` becomes "Rust + macroquad") is still
+a default, but it kept its name because `game::Builder::from_stack` says it is a game engine: the
+guard that keeps Unity, Unreal and Godot for their editors applied to Rust, whose game library has
+no editor to keep. Let a Rust game default follow the Rust library the build wrote in Cargo.toml,
+and keep `used_in`'s package.json-only rule for every named stack so a leftover Cargo.toml can't
+replace one (#1398).
+
+A Cargo library can be declared only for the build target (`[target.'cfg(windows)'.dependencies]`,
+or a target triple). Read the tables the host selects as well as `[dependencies]`, and leave the
+ones for another target out so their libraries aren't taken for installed. `target_env` can be
+the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
+or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
+library counts.
 
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command

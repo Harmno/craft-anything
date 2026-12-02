@@ -1247,7 +1247,7 @@ impl<'a> D<'a> {
     /// `swift-demangle`. The operand is an underscore (popped as `FirstMarker`), then the
     /// declaration it specializes, then the type it is specialized for, in that order. The digit is
     /// consumed and not printed.
-    fn generic_specialization(&mut self) -> R<()> {
+    fn generic_specialization(&mut self, not_re_abstracted: bool) -> R<()> {
         let serialized = self.next_if(b'q');
         let kind = self.next()?;
         if !kind.is_ascii_digit() {
@@ -1285,7 +1285,8 @@ impl<'a> D<'a> {
             entries.push("serialized".to_string());
         }
         entries.extend(params.iter().map(|n| render(n, 0)));
-        self.push(N::Global { prefix: format!("generic specialization <{}> of", entries.join(", ")), inner: Box::new(base), suffix: String::new() })
+        let phrase = if not_re_abstracted { "generic not re-abstracted specialization" } else { "generic specialization" };
+        self.push(N::Global { prefix: format!("{phrase} <{}> of", entries.join(", ")), inner: Box::new(base), suffix: String::new() })
     }
 
     /// `Tf`: a function signature specialization of the function before it, such as
@@ -1887,9 +1888,20 @@ impl<'a> D<'a> {
             b'N' => self.global("type metadata for"),
             b'Q' => match self.next()? {
                 b'z' => {
-                    let name = self.pop_name()?;
+                    let (qual, name) = if matches!(self.stack.last(), Some(N::Nominal { kind: 'P', .. })) {
+                        let q = self.pop()?;
+                        let n = self.pop_name()?;
+                        (Some(q), n)
+                    } else {
+                        let n = self.pop_name()?;
+                        (None, n)
+                    };
                     self.note_param(0);
-                    let n = N::Member { base: Box::new(N::Param(0, 0)), name };
+                    let full_name = match qual {
+                        Some(proto) => format!("{}.{}", path(&proto, 0), name),
+                        None => name,
+                    };
+                    let n = N::Member { base: Box::new(N::Param(0, 0)), name: full_name };
                     self.add_sub(&n)?;
                     self.push(n)
                 }
@@ -2152,7 +2164,8 @@ impl<'a> D<'a> {
                 // requirement (`A == B` / `A.X == B`); the next byte is then
                 // the parameter marker, as for a conformance requirement.
                 let same_type = matches!(kind, b's' | b't' | b'T');
-                let param_marker = if same_type { self.next()? } else { kind };
+                let member_conf = matches!(kind, b'p' | b'P');
+                let param_marker = if same_type || member_conf { self.next()? } else { kind };
                 let (param, depth, idx) = match param_marker {
                     b'z' => ("A".to_string(), 0, 0),
                     b'_' => ("B".into(), 0, 1),
@@ -2175,16 +2188,16 @@ impl<'a> D<'a> {
                 };
                 // Only a depth-0 parameter is one of the signature's own listed parameters.
                 self.note_param(if depth == 0 { idx } else { 0 });
-                let members = if same_type {
+                let members = if same_type || member_conf {
                     let mut ms = Vec::new();
                     match kind {
-                        b't' => {
+                        b't' | b'p' => {
                             if !self.assoc_name_on_top() {
                                 return Err("associated type name for Rt".into());
                             }
                             ms.push(self.pop_assoc_name()?);
                         }
-                        b'T' => {
+                        b'T' | b'P' => {
                             while self.assoc_name_on_top() || matches!(self.stack.last(), Some(N::FirstMarker)) {
                                 if matches!(self.stack.last(), Some(N::FirstMarker)) {
                                     let _ = self.stack.pop();
@@ -2198,7 +2211,7 @@ impl<'a> D<'a> {
                         _ => {}
                     }
                     ms.reverse();
-                    if matches!(kind, b't' | b'T') && !ms.is_empty() {
+                    if matches!(kind, b't' | b'T' | b'p' | b'P') && !ms.is_empty() {
                         let mut left = N::Param(depth, idx);
                         for m in &ms {
                             left = N::Member { base: Box::new(left), name: m.clone() };
@@ -2209,13 +2222,19 @@ impl<'a> D<'a> {
                 } else {
                     Vec::new()
                 };
-                let proto = self.pop_type()?;
+                // A conformance requirement's right operand is a protocol, which `swift-demangle`
+                // also takes written out as a plain name with its module (`s16TextOutputStream` for
+                // `A: Swift.TextOutputStream`) instead of a protocol kind letter. The right operand
+                // of a same-type requirement is a type, so that branch stays strict.
+                let proto = if same_type { self.pop_type()? } else { self.pop_protocol()? };
                 let text = if same_type {
                     if members.is_empty() {
                         format!("{param} == {}", render(&proto, 0))
                     } else {
                         format!("{param}.{} == {}", members.join("."), render(&proto, 0))
                     }
+                } else if member_conf && !members.is_empty() {
+                    format!("{param}.{}: {}", members.join("."), render(&proto, 0))
                 } else {
                     format!("{param}: {}", render(&proto, 0))
                 };
@@ -2282,7 +2301,8 @@ impl<'a> D<'a> {
                         return self.generic_pre_specialization();
                     }
                     b'L' => return self.protocol_requirements_base_descriptor(),
-                    b'g' | b'B' => return self.generic_specialization(),
+                    b'g' | b'B' => return self.generic_specialization(false),
+                    b'G' => return self.generic_specialization(true),
                     b'x' => "dynamically replaceable key for",
                     b'X' => "dynamically replaceable variable for",
                     b'I' => "dynamically replaceable thunk for",
