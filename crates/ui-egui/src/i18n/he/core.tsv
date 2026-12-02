@@ -40,7 +40,7 @@ A WebAssembly module (code that runs in a browser)	מודול WebAssembly (קו�
 A Windows program	תוכנית Windows
 A ZIP archive	ארכיון ZIP
 A bundle of ready-made code that many programs share.	חבילה של קוד מוכן שתוכניות רבות חולקות ביניהן.
-A coding agent such as Claude Code builds it, and an AI answers your questions in plain words. Change this any time in Settings → AI.	סוכן תכנות כמו Claude Code בונה את זה, ו-AI עונה על השאלות שלך במילים פשוטות. ניתן לשנות זאת בכל עת תחת הגדרות › AI.
+A coding agent such as Claude Code builds it, and an AI answers your questions in plain words. Change this any time in Settings → AI.	סוכן תכנות כמו Claude Code בונה את זה, ו-AI עונה על השאלות במילים פשוטות. ניתן לשנות זאת בכל עת תחת הגדרות › AI.
 A command's output shows here when it finishes.	הפלט של הפקודה יופיע כאן כשהיא תסתיים.
 A copy to try something else from here.	עותק שממנו אפשר לנסות משהו אחר מכאן.
 A file of machine code that a computer can run directly, like an .exe or an app.	קובץ של קוד מכונה שמחשב יכול להריץ ישירות, כמו קובץ .exe או אפליקציה.
@@ -57,7 +57,7 @@ A frozen copy takes {size}; a light copy takes {light}.	עותק מוקפא תו
 A game	משחק
 A game's files	קבצים של משחק
 A light copy	עותק קל
-A locked room for running a program so it can't touch the rest of your computer.	חדר נעול להרצת תוכנית כך שלא תוכל לגעת בשאר המחשב שלך.
+A locked room for running a program so it can't touch the rest of your computer.	חדר נעול להרצת תוכנית כך שלא תוכל לגעת בשאר המחשב.
 A map of which functions call which other functions.	מפה שמראה אילו פונקציות קוראות לאילו פונקציות אחרות.
 A name the program's author gave to a function or variable that survived in the file.	שם שמחבר התוכנית נתן לפונקציה או למשתנה, ושנשמר בקובץ.
 A named piece of a program that does one job, like "add two numbers" or "save the file".	חלק בעל שם מתוך תוכנית שמבצע פעולה אחת, כמו "הוספת שני מספרים" או "שמירת הקובץ".
@@ -108,7 +108,7 @@ Add pictures of the original	הוספת תמונות של המקור
 Add pictures of the original (optional: screenshots help it look right)	הוספת תמונות של המקור (אופציונלי: צילומי מסך עוזרים למראה מדויק)
 Add to a running build	הוספה לבנייה פעילה
 Added	נוסף
-Added {n} picture(s). The builder uses them from your next change.	נוספו {n} תמונות. הבונה ישתמש בהן החל מהשינוי הבא שלך.
+Added {n} picture(s). The builder uses them from your next change.	נוספו {n} תמונות. הבונה ישתמש בהן החל מהשינוי הבא.
 Address to file offset	המרת כתובת להיסט בקובץ
 Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.	מוסיף את הדיקומפיילר שלו למצב עמוק. Craft Anything יכולה להוריד ולהגדיר אותו עבורך.
 Advanced	מתקדם
@@ -148,7 +148,7 @@ App details on device	פרטי האפליקציה במכשיר
 Apple apps	אפליקציות Apple
 Apply model options	החלת אפשרויות מודל
 Approve an agent action	אישור פעולת סוכן
-Apps and games: keep refining until they look this alike to your pictures. Off, the likeness is only reported.	אפליקציות ומשחקים: שיפור מתמשך עד שיראו דומים לתמונות שלך במידה זו. כשכבוי, הדמיון רק מדווח.
+Apps and games: keep refining until they look this alike to your pictures. Off, the likeness is only reported.	אפליקציות ומשחקים: שיפור מתמשך עד שיראו דומים לתמונות שצורפו במידה זו. כשכבוי, הדמיון רק מדווח.
 Architectures	ארכיטקטורות
 Archive	ארכיון
 Archives	ארכיונים
@@ -304,7 +304,7 @@ Couldn't look through that folder.	לא ניתן היה לעיין בתיקיי�
 Couldn't open it.	לא ניתן היה לפתוח את זה.
 Couldn't open the folder.	לא ניתן היה לפתוח את התיקייה.
 Couldn't open {}: {}	לא ניתן היה לפתוח את {}: {}
-Couldn't save your settings.	לא ניתן היה לשמור את ההגדרות שלך.
+Couldn't save your settings.	לא ניתן היה לשמור את ההגדרות.
 Couldn't start a worker thread: {e}	לא ניתן היה להפעיל תהליכון עבודה: {e}
 Couldn't start it.	לא ניתן היה להפעיל את זה.
 Coverage unknown	כיסוי לא ידוע
@@ -314,7 +314,7 @@ Craft Anything or the computer closed while it was working. Everything so far is
 Craft Anything reads its code and files with every tool it has. For your private use.	Craft Anything קורא את הקוד והקבצים שלו באמצעות כל הכלים שברשותו. לשימושך הפרטי.
 Craft Anything reads the original's code, files and page source with every tool it has, and with Ghidra when it's installed.	Craft Anything קורא את הקוד, הקבצים וקוד המקור של הדף של המקור באמצעות כל הכלים שברשותו, ועם Ghidra כשהיא מותקנת.
 Craft Anything report.md	דוח Craft Anything.md
-Craft Anything's records, checks and anything it built in app/ are deleted. Your own files in the folder stay as they are.	הרישומים, הבדיקות וכל מה ש-Craft Anything בנה בתיקיית app/ נמחקים. הקבצים שלך בתיקייה נשארים כפי שהם.
+Craft Anything's records, checks and anything it built in app/ are deleted. Your own files in the folder stay as they are.	הרישומים, הבדיקות וכל מה ש-Craft Anything בנה בתיקיית app/ נמחקים. הקבצים המקוריים בתיקייה נשארים כפי שהם.
 Crash dump	קובץ קריסה (Crash dump)
 Create the project	יצירת הפרויקט
 Critical	קריטי
@@ -344,7 +344,7 @@ Delete it	מחיקה
 Delete the project	מחיקת הפרויקט
 Delete {name}?	למחוק את {name}?
 Deleted.	נמחק.
-Deleted. Your own files are still in the folder.	נמחק. הקבצים שלך עדיין נמצאים בתיקייה.
+Deleted. Your own files are still in the folder.	נמחק. הקבצים המקוריים עדיין נמצאים בתיקייה.
 Delete…	מחיקה…
 Deliberately scrambled to make it hard to read, without changing what it does.	עורפל במכוון כדי להקשות על הקריאה, בלי לשנות את אופן הפעולה.
 Demangle Swift symbols	פענוח שמות סמלי Swift
@@ -567,7 +567,7 @@ Is there any readable text inside?	האם יש בפנים טקסט קריא?
 Is this file safe to open?	האם בטוח לפתוח את הקובץ הזה?
 It closed straight away.	זה נסגר מיד.
 It closed straight away. It said:	זה נסגר מיד. ההודעה הייתה:
-It isn't on this computer yet. Craft Anything can download Ghidra {version} and the Java runtime it needs (about {mb} MB), check both against their publishers' checksums, and set them up in its own folder. Nothing else on your computer changes.	היא עדיין לא נמצאת במחשב זה. Craft Anything יכול להוריד את Ghidra {version} ואת סביבת הריצה של Java שהיא צריכה (כ-{mb} MB), לאמת את שניהם מול סכומי הביקורת של המפיצים, ולהגדיר אותם בתיקייה משלו. שום דבר אחר במחשב שלך לא משתנה.
+It isn't on this computer yet. Craft Anything can download Ghidra {version} and the Java runtime it needs (about {mb} MB), check both against their publishers' checksums, and set them up in its own folder. Nothing else on your computer changes.	היא עדיין לא נמצאת במחשב זה. Craft Anything יכול להוריד את Ghidra {version} ואת סביבת הריצה של Java שהיא צריכה (כ-{mb} MB), לאמת את שניהם מול סכומי הביקורת של המפיצים, ולהגדיר אותם בתיקייה משלו. שום דבר אחר במחשב אינו משתנה.
 It isn't on this computer yet. Install Ghidra {version} from its release page, then choose its folder.	היא עדיין לא נמצאת במחשב זה. יש להתקין את Ghidra {version} מדף השחרור שלה, ולאחר מכן לבחור את התיקייה שלה.
 It's already open.	זה כבר פתוח.
 It's already open. Right-click it to open another copy.	כבר פתוח. לחיצה ימנית תפתח עותק נוסף.
@@ -592,7 +592,7 @@ Just look inside	פשוט להציץ פנימה
 Work on my project	עבודה על הפרויקט שלי
 Work on a project you already have	עבודה על פרויקט שכבר יש לך
 Pick its folder, say what you want, then press Start.	יש לבחור את התיקייה, לתאר את המבוקש, וללחוץ על התחלה.
-Where is your project?	איפה הפרויקט שלך נמצא?
+Where is your project?	איפה הפרויקט נמצא?
 Choose your project's folder…	בחירת תיקיית הפרויקט…
 For example: add a dark mode	לדוגמה: הוספת מצב כהה
 Pick your project's folder first.	יש לבחור תחילה את תיקיית הפרויקט.
@@ -743,7 +743,7 @@ Not now	לא עכשיו
 Nothing allowed yet.	עדיין לא אושרה אף פעולה.
 Nothing found	לא נמצא דבר
 Nothing inside it is read.	שום דבר מתוכו אינו נקרא.
-Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	שום דבר מתוכו אינו נקרא; Craft Anything עובדת מתוך מה שאפשר לראות. הגרסה שלך מקבלת גרפיקה משלה.
+Nothing inside it is read; Craft Anything works from what you can see. Your version gets its own art.	שום דבר מתוכו אינו נקרא; Craft Anything פועל מתוך מה שאפשר לראות. הגרסה הנבנית מקבלת גרפיקה משלה.
 Nothing inside the original is read: not its code, files or page source. Craft Anything works from what you can see: pictures, the page as a visitor sees it, and watching it run.	שום דבר מתוך המקור אינו נקרא: לא הקוד שלו, לא הקבצים ולא קוד המקור של הדף. Craft Anything עובדת מתוך מה שאפשר לראות: תמונות, הדף כפי שמבקר רואה אותו, וצפייה בו בזמן ריצה.
 Nothing made yet. What you make shows up here.	עדיין לא נוצר דבר. מה שתיצור יופיע כאן.
 Nothing matches the filter.	שום דבר לא תואם למסנן.
@@ -817,9 +817,9 @@ Overview	סקירה כללית
 Packet capture overview	סקירת לכידת מנות
 Packet fields	שדות מנה
 Page through evidence	לדפדף בין הראיות
-Part of the app got stuck, so it was stopped and the rest carried on. Your work is kept.	חלק מהאפליקציה נתקע, ולכן הוא נעצר והשאר המשיך. העבודה שלך נשמרה.
-Part of the app is stuck. Restarting clears it, and your work is kept.	חלק מהאפליקציה תקוע. הפעלה מחדש תפתור זאת, והעבודה שלך נשמרת.
-Part of this screen hit a bug and was skipped. Your work is safe.	חלק ממסך זה נתקל בבאג ודולג עליו. העבודה שלך בטוחה.
+Part of the app got stuck, so it was stopped and the rest carried on. Your work is kept.	חלק מהאפליקציה נתקע, ולכן הוא נעצר והשאר המשיך. העבודה נשמרה.
+Part of the app is stuck. Restarting clears it, and your work is kept.	חלק מהאפליקציה תקוע. הפעלה מחדש תפתור זאת, והעבודה נשמרת.
+Part of this screen hit a bug and was skipped. Your work is safe.	חלק ממסך זה נתקל בבאג ודולג עליו. העבודה בטוחה.
 Paste pictures	הדבקת תמונות
 Paste your API key (kept in your system keychain)	הדבקת מפתח ה-API (נשמר בצרור המפתחות של המערכת)
 Paste your {name} key	הדבקת מפתח ה-{name}
@@ -1068,7 +1068,7 @@ Stop a stand-in backend	עצירת צד-שרת חלופי
 Stop generated assets	עצירת נכסים מיוצרים
 Stop listing {folder}	הפסקת הצגת {folder} ברשימה
 Stopped here	נעצר כאן
-Stops the current step and sends your notes straight away.	עוצר את השלב הנוכחי ושולח את ההערות שלך מיד.
+Stops the current step and sends your notes straight away.	עצירת השלב הנוכחי ושליחת ההערות מיד.
 Strings	מחרוזות
 Studio	סטודיו
 Studio (dark)	סטודיו (כהה)
@@ -1098,7 +1098,7 @@ That folder is already a project, so it's open now.	תיקייה זו היא כ�
 The Rust toolchain (rustup.rs).	ערכת הכלים של Rust (rustup.rs).
 The builder answers its own questions and says what it chose ("I decided: …"), so you can change it.	הבונה משיב על השאלות שלו ומציג מה בחר ("החלטתי: …"), כדי שתוכלו לשנות את ההחלטה.
 The builder makes the game's 3D models and textures from descriptions of original designs, paid from your fal.ai account. Models are low-poly so the game runs fast. A textured model costs {model} and a picture {picture}. Each project has a {budget} budget, and you're asked before it goes over. The key is kept in your system keychain.	הבונה יוצר את מודלי התלת-ממד והטקסטורות של המשחק מתוך תיאורים של עיצובים מקוריים, בתשלום מחשבון ה-fal.ai המחובר. המודלים הם דלי פוליגונים כדי שהמשחק ירוץ מהר. מודל עם טקסטורה עולה {model} ותמונה עולה {picture}. לכל פרויקט יש תקציב של {budget}, ותתבקש הסכמה לפני חריגה ממנו. המפתח נשמר בצרור המפתחות של המערכת.
-The builder reads them (code, notes, pictures) and builds the app in a new app folder beside them. Your files stay as they are.	הבונה קורא אותם (קוד, הערות, תמונות) ובונה את האפליקציה בתיקיית אפליקציה חדשה לצדם. הקבצים שלך נשארים כפי שהם.
+The builder reads them (code, notes, pictures) and builds the app in a new app folder beside them. Your files stay as they are.	הבונה קורא אותם (קוד, הערות, תמונות) ובונה את האפליקציה בתיקיית אפליקציה חדשה לצדם. הקבצים המקוריים נשארים כפי שהם.
 The builder will decide its questions and tell you what it chose.	הבונה יענה בעצמו על השאלות ויציין מה בחר.
 The builder works on these files directly and keeps what works. Craft Anything adds a few records of its own beside them.	הבונה עובד ישירות על הקבצים האלה ושומר על מה שעובד. Craft Anything מוסיף כמה רשומות משלו לצדם.
 The builder's questions	השאלות של הבונה
@@ -1108,7 +1108,7 @@ The built-in engines still show you everything they find.	המנועים המו�
 The clipboard can't be read:	לא ניתן לקרוא את לוח העריכה:
 The code	הקוד
 The code format Android apps use.	פורמט הקוד שאפליקציות Android משתמשות בו.
-The coding agent's estimate at API prices, not your bill. A subscription isn't charged this.	ההערכה של סוכן הקוד לפי מחירי API, לא החשבון שלך. מנוי אינו מחויב בסכום זה.
+The coding agent's estimate at API prices, not your bill. A subscription isn't charged this.	ההערכה של סוכן הקוד לפי מחירי API, לא החיוב בפועל. מנוי אינו מחויב בסכום זה.
 The download keeps going in the background.	ההורדה ממשיכה לרוץ ברקע.
 The first instruction a program runs when it starts.	ההוראה הראשונה שתוכנית מריצה כשהיא מתחילה.
 The full toolset, evidence and logs.	מערך הכלים המלא, הראיות והיומנים.
@@ -1252,7 +1252,7 @@ Where is the program?	איפה התוכנית?
 Where should new projects go?	לאן לשמור פרויקטים חדשים?
 Where we found it	איפה מצאנו את זה
 Whether they're the app to edit in place, or material the app starts from beside them.	האם הם האפליקציה לעריכה במקום, או חומר שממנו האפליקציה מתחילה לצדם.
-Which AI answers your questions	איזה AI עונה על השאלות שלך
+Which AI answers your questions	איזה AI עונה על השאלות
 Which file is the main program?	איזה קובץ הוא התוכנית הראשית?
 Which files does it read or write?	אילו קבצים הוא קורא או כותב?
 Which function is this in	באיזו פונקציה זה נמצא
@@ -1276,11 +1276,11 @@ Workbench	סביבת עבודה
 Worked it out	הוסק
 Worked it out: computed step by step from things we saw.	הוסק: חושב שלב אחר שלב מדברים שראינו.
 Worked through {n} steps	עבר על {n} שלבים
-Working on it	עובד על זה
-Working on your answer	עובד על התשובה שלך
+Working on it	בעיבוד
+Working on your answer	הכנת התשובה
 Working out how much space a copy takes…	חישוב המקום שתופס עותק…
-Working…	עובד…
-Working… ({n} steps so far)	עובד… ({n} שלבים עד כה)
+Working…	בעיבוד…
+Working… ({n} steps so far)	בעיבוד… ({n} שלבים עד כה)
 Write a project file	כתיבת קובץ פרויקט
 Write a readable report	כתיבת דוח קריא
 Write comment	כתיבת הערה
@@ -1292,15 +1292,15 @@ Wrote {what} to {}	נכתב {what} אל {}
 You answered: {a}	ענית: {a}
 You chose:	בחרת:
 You're all set	הכול מוכן
-Your app is ready	האפליקציה שלך מוכנה
-Your brains	מנועי ה-AI שלך
-Your fal.ai key	מפתח ה-fal.ai שלך
-Your game is ready	המשחק שלך מוכן
-Your message wasn't sent: another project was opened while its pictures were copied.	ההודעה שלך לא נשלחה: פרויקט אחר נפתח בזמן שהתמונות שלה הועתקו.
-Your own tool installs (optional)	התקנות כלים משלך (אופציונלי)
-Your project starts as soon as it's done.	הפרויקט שלך מתחיל מיד כשהתהליך מסתיים.
-Your version	הגרסה שלך
-Your website is ready	האתר שלך מוכן
+Your app is ready	האפליקציה מוכנה
+Your brains	מנועי ה-AI המוגדרים
+Your fal.ai key	מפתח ה-fal.ai
+Your game is ready	המשחק מוכן
+Your message wasn't sent: another project was opened while its pictures were copied.	ההודעה לא נשלחה: פרויקט אחר נפתח בזמן שהתמונות שלה הועתקו.
+Your own tool installs (optional)	התקנות כלים מקומיות (אופציונלי)
+Your project starts as soon as it's done.	הפרויקט מתחיל מיד כשהתהליך מסתיים.
+Your version	הגרסה הנבנית
+Your website is ready	האתר מוכן
 a new folder in {dir}	תיקייה חדשה בתוך {dir}
 a picture	תמונה
 about ${n}	בערך ${n}
@@ -1338,13 +1338,13 @@ scene	סצנה
 scenes	סצנות
 source map	מפת מקור
 start page	דף פתיחה
-the app is built beside your files, starting from them	האפליקציה נבנית לצד הקבצים שלך, ומתחילה מהם
+the app is built beside your files, starting from them	האפליקציה נבנית לצד הקבצים הקיימים, ומתחילה מהם
 the built-in engines	המנועים המובנים
 the prompt box changed height	תיבת ההנחיה שינתה גובה
 title bar	שורת כותרת
 under $0.01	פחות מ-$0.01
 yesterday	אתמול
-your files there are the app, edited in place	הקבצים שלך שם הם האפליקציה, ונערכים במקום
+your files there are the app, edited in place	הקבצים שם הם האפליקציה, ונערכים במקום
 {:.1} GB	{:.1} GB
 {:.1}M	{:.1}M
 {backend}: {input_tokens} in / {output_tokens} out{cost}	{backend}: {input_tokens} קלט / {output_tokens} פלט{cost}
@@ -1485,7 +1485,7 @@ Update and restart	עדכון והפעלה מחדש
 Update ready. Restarting…	העדכון מוכן. מפעיל מחדש…
 Updated to {version}.	עודכן לגרסה {version}.
 Use Releases or your package manager to update this installation.	יש להשתמש במהדורות (Releases) או במנהל החבילות כדי לעדכן התקנה זו.
-You're up to date.	הגרסה שלך עדכנית.
+You're up to date.	הגרסה המותקנת עדכנית.
 {version} is available.	גרסה {version} זמינה.
 Forget a website sign-in	שכיחת התחברות לאתר
 Sign in to a website	התחברות לאתר
@@ -1536,8 +1536,8 @@ ComfyUI address	כתובת ComfyUI
 ComfyUI workflow	תהליך עבודה של ComfyUI
 e.g. http://192.168.1.20:8188	לדוגמה, http://192.168.1.20:8188
 API-format workflow JSON, optional	קובץ JSON של תהליך עבודה בפורמט API, אופציונלי
-on your server	בשרת שלך
-No key needed; pictures are made on your server.	לא נדרש מפתח; תמונות נוצרות בשרת שלך.
+on your server	בשרת עצמאי
+No key needed; pictures are made on your server.	לא נדרש מפתח; תמונות נוצרות בשרת העצמאי.
 Test ComfyUI	בדיקת ComfyUI
 Looking for checkpoints…	חיפוש נקודות ביקורת…
 {n} checkpoints found	נמצאו {n} נקודות ביקורת
