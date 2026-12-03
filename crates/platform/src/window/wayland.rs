@@ -39,6 +39,11 @@ struct Placed {
     title: String,
     x: i32,
     y: i32,
+    /// How high the window is drawn: tiled 0, floating 1, full screen 2, and 3 more on a
+    /// Hyprland special workspace, which is drawn over the others.
+    layer: u8,
+    /// It has the focus, which puts it over the windows of its own layer.
+    focused: bool,
 }
 
 /// The screens' layout: its top-left corner and logical width, to map a window onto the portal's
@@ -86,6 +91,14 @@ fn hyprland(clients: &Value, monitors: Option<&Value>) -> (Vec<Placed>, Option<L
                 title: c.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
                 x: i32::try_from(at.first()?.as_i64()?).ok()?,
                 y: i32::try_from(at.get(1)?.as_i64()?).ok()?,
+                layer: {
+                    let full = c.get("fullscreen").is_some_and(|f| f.as_bool().unwrap_or(false) || f.as_i64().is_some_and(|n| n != 0));
+                    let floating = c.get("floating").and_then(Value::as_bool).unwrap_or(false);
+                    let special = c.pointer("/workspace/id").and_then(Value::as_i64).is_some_and(|w| w < 0);
+                    let own = if full { 2 } else { u8::from(floating) };
+                    own + if special { 3 } else { 0 }
+                },
+                focused: int(c, "focusHistoryID") == Some(0),
             })
         })
         .collect();
@@ -103,10 +116,11 @@ fn hyprland(clients: &Value, monitors: Option<&Value>) -> (Vec<Placed>, Option<L
 /// the layout's logical pixels.
 fn sway(tree: &Value, outputs: Option<&Value>) -> (Vec<Placed>, Option<Layout>) {
     let mut placed = Vec::new();
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
-        for key in ["nodes", "floating_nodes"] {
-            stack.extend(node.get(key).and_then(Value::as_array).into_iter().flatten());
+    // Each node with whether it lies in a floating container.
+    let mut stack = vec![(tree, false)];
+    while let Some((node, floating)) = stack.pop() {
+        for (key, floats) in [("nodes", floating), ("floating_nodes", true)] {
+            stack.extend(node.get(key).and_then(Value::as_array).into_iter().flatten().map(|n| (n, floats)));
         }
         let Some(pid) = int(node, "pid") else { continue };
         let rect = node.get("rect");
@@ -124,6 +138,8 @@ fn sway(tree: &Value, outputs: Option<&Value>) -> (Vec<Placed>, Option<Layout>) 
             title: node.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
             x: i32::try_from(x).unwrap_or(0),
             y: i32::try_from(y).unwrap_or(0),
+            layer: if int(node, "fullscreen_mode").is_some_and(|m| m != 0) { 2 } else { u8::from(floating) },
+            focused: node.get("focused").and_then(Value::as_bool).unwrap_or(false),
         });
     }
     let layout = layout(
@@ -139,6 +155,23 @@ fn sway(tree: &Value, outputs: Option<&Value>) -> (Vec<Placed>, Option<Layout>) 
             }),
     );
     (placed, layout)
+}
+
+/// Whether a shown window is drawn over part of window `i`: one of a higher layer, or of its own
+/// layer when `i` doesn't have the focus (the order among those isn't known).
+fn covered(placed: &[Placed], i: usize) -> bool {
+    let Some(t) = placed.get(i) else { return false };
+    let span = |p: &Placed| {
+        let (x, y) = (i64::from(p.x), i64::from(p.y));
+        (x, y, x + i64::from(p.candidate.width), y + i64::from(p.candidate.height))
+    };
+    let (ax, ay, bx, by) = span(t);
+    placed.iter().enumerate().any(|(j, o)| {
+        let (cx, cy, dx, dy) = span(o);
+        let overlaps = cx < bx && ax < dx && cy < by && ay < dy;
+        let above = o.layer > t.layer || (o.layer == t.layer && !t.focused);
+        j != i && o.candidate.shown && overlaps && above
+    })
 }
 
 /// The layout around screens given as (x, y, logical width).
@@ -318,7 +351,17 @@ pub(super) fn capture(pid: u32, app_name: Option<&str>) -> Result<WindowShot, To
     let find = || -> Result<Option<(Placed, Option<Layout>)>, ToolError> {
         let Some((placed, layout)) = windows() else { return Ok(None) };
         let candidates: Vec<Candidate> = placed.iter().map(|p| p.candidate.clone()).collect();
-        let chosen = choose(&candidates, pid, app_name).and_then(|i| placed.get(i)).cloned().ok_or_else(no_window)?;
+        let i = choose(&candidates, pid, app_name).ok_or_else(no_window)?;
+        let chosen = placed.get(i).cloned().ok_or_else(no_window)?;
+        // The screenshot shows whatever is on top; a window drawn over this one would be pictured
+        // in its place.
+        if covered(&placed, i) {
+            return Err(ToolError::new(
+                ErrorCode::NotFound,
+                "Another window covers part of the program's window, so a picture of the screen there wouldn't show it.",
+            )
+            .with_remediation("Bring the program's window to the front, or move the other window off it, and try again."));
+        }
         Ok(Some((chosen, layout)))
     };
     let same = |a: &Option<(Placed, Option<Layout>)>, b: &Option<(Placed, Option<Layout>)>| match (a, b) {
@@ -395,7 +438,14 @@ mod tests {
     fn a_window_is_cut_from_the_screen_at_the_pictures_scale() {
         // A 4×2 logical layout pictured at 8×4: the window at (1, 0), 2×1, is 4×2 pixels at (2, 0).
         let rgba: Vec<u8> = (0..8 * 4).flat_map(|i| [i as u8, 0, 0, 255]).collect();
-        let w = Placed { candidate: Candidate { pid: Some(1), app: "a".into(), width: 2, height: 1, shown: true }, title: String::new(), x: 1, y: 0 };
+        let w = Placed {
+            candidate: Candidate { pid: Some(1), app: "a".into(), width: 2, height: 1, shown: true },
+            title: String::new(),
+            x: 1,
+            y: 0,
+            layer: 0,
+            focused: false,
+        };
         let (width, height, cut) = crop(8, 4, &rgba, Layout { x: 0, y: 0, width: 4 }, &w).unwrap();
         assert_eq!((width, height), (4, 2));
         assert_eq!(cut[0], 2, "starts at the window's left edge");
@@ -403,6 +453,28 @@ mod tests {
         assert!(crop(8, 4, &rgba, Layout { x: i32::MIN, y: 0, width: 4 }, &far).is_none(), "coordinates far apart don't overflow");
         let off = Placed { x: 9, ..w };
         assert!(crop(8, 4, &rgba, Layout { x: 0, y: 0, width: 4 }, &off).is_none(), "a window off the screen has no picture");
+    }
+
+    #[test]
+    fn a_window_drawn_over_the_program_is_found() {
+        let tree = json!({"nodes": [{"nodes": [{"pid": 7, "app_id": "game", "name": "g", "visible": true, "focused": false, "rect": {"x": 0, "y": 0, "width": 400, "height": 300}},
+                                                {"pid": 9, "app_id": "foot", "name": "t", "visible": true, "rect": {"x": 400, "y": 0, "width": 400, "height": 300}}],
+                           "floating_nodes": [{"pid": 8, "app_id": "popup", "name": "p", "visible": true, "rect": {"x": 350, "y": 100, "width": 100, "height": 50}}]}]});
+        let (placed, _) = sway(&tree, None);
+        let at = |pid: u32| placed.iter().position(|p| p.candidate.pid == Some(pid)).unwrap();
+        assert!(covered(&placed, at(7)), "a floating window over a tiled one covers it");
+        assert!(!covered(&placed, at(8)), "the floating window itself is on top");
+        let apart = json!({"nodes": [{"nodes": [{"pid": 7, "app_id": "game", "name": "g", "visible": true, "rect": {"x": 0, "y": 0, "width": 400, "height": 300}},
+                                                 {"pid": 9, "app_id": "foot", "name": "t", "visible": true, "rect": {"x": 400, "y": 0, "width": 400, "height": 300}}]}]});
+        let (placed, _) = sway(&apart, None);
+        assert!(!covered(&placed, 0) && !covered(&placed, 1), "windows side by side don't cover each other");
+        let clients = json!([
+            {"at": [0, 0], "size": [400, 300], "pid": 7, "class": "game", "title": "G", "mapped": true, "hidden": false, "floating": true, "focusHistoryID": 0, "workspace": {"id": 1}},
+            {"at": [100, 100], "size": [400, 300], "pid": 9, "class": "foot", "title": "T", "mapped": true, "hidden": false, "floating": false, "focusHistoryID": 1, "workspace": {"id": 1}}
+        ]);
+        let (placed, _) = hyprland(&clients, None);
+        assert!(!covered(&placed, 0), "a focused floating window is over a tiled one");
+        assert!(covered(&placed, 1), "and covers it");
     }
 
     #[test]
