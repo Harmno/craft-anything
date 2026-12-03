@@ -3403,6 +3403,12 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
+      parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
+      rows written before the column existed; they showed NULL with the note until this change. A
+      parenthesized expression (`DEFAULT ((5+1))`) and a sign outside the parentheses
+      (`DEFAULT (-(5))`) still show NULL with the note.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-nested-parentheses-around-a-default
 - [x] A SQLite schema whose `sqlite_schema` b-tree couldn't be read whole (an unreadable child
       page or row, a page of the wrong kind, a walk budget spent) was listed as complete: the
       overview dropped the walk's `incomplete` flag and notes. `schema_truncated` is now set for
