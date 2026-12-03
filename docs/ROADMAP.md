@@ -2731,6 +2731,12 @@ Gaps found while using the app for real projects.
       - claimed: ilijachrchev, branch feature/57-browse-deep-findings
 - [ ] Ask about one row inside a saved record (one function of a saved functions list, one
       string), not only the whole record (#57)
+- [x] Rust setup says what to do when rustup is on the computer without a selected toolchain
+      (Homebrew's rustup ships only `rustup`; `cargo` appears after `rustup default`), instead of
+      pointing at rustup.rs, whose installer refuses to run over an existing install (#2252): the
+      engine inventory finds rustup, the Rust setup step, status line and modal say to run
+      `rustup default stable`, and so does a new build's missing-cargo stop
+      — claimed: kaovilai, branch bugfix/rustup-toolchain-message
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
