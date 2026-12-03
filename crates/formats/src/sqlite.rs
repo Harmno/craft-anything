@@ -1463,13 +1463,34 @@ fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
 }
 
 /// A literal DEFAULT as SQLite reads it into a column of this affinity: `NULL`, booleans, quoted
-/// or bare words, `X'…'`, numbers (with optional digit separators), hex integers and one
-/// parenthesized literal; anything else (an expression, a keyword) stays unknown. A TEXT column
-/// reads a number as text; a NUMERIC or REAL column reads
-/// text that is a number as that number (a REAL column then turns a whole number into a REAL, as
-/// it does for stored values); a BLOB column, or one with no type, keeps the literal's own type.
+/// or bare words, `X'…'` (with an optional sign), numbers (with optional digit separators), hex
+/// integers and one parenthesized literal; anything else (an expression, a keyword) stays
+/// unknown. A TEXT column reads a number as text; a NUMERIC or REAL column reads text that is a
+/// number as that number (a REAL column then turns a whole number into a REAL, as it does for
+/// stored values); a BLOB column, or one with no type, keeps the literal's own type.
 fn literal_default(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
     literal_value(tokens, affinity, true)
+}
+
+/// The bytes of an `X'…'` token's quoted hex, or `None` when it isn't a whole number of bytes.
+fn hex_blob_bytes(quoted: &str) -> Option<Vec<u8>> {
+    if !quoted.starts_with('\'') || !quoted.ends_with('\'') || quoted.len() < 2 {
+        return None;
+    }
+    let hex = quoted.get(1..quoted.len().checked_sub(1)?)?;
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = char::from(*pair.first()?).to_digit(16)?;
+            let low = char::from(*pair.get(1)?).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        })
+        .collect()
 }
 
 /// A top-level `DEFAULT` value, or one inside its parentheses. Bare and double-quoted words are
@@ -1509,9 +1530,16 @@ fn literal_value(tokens: &[&str], affinity: Affinity, allow_words: bool) -> Opti
     }
     let number = if matches!(token, "+" | "-") {
         let value = *tokens.get(1)?;
-        // SQLite drops a unary plus before a literal, so `+X'41'` is still the blob.
-        if token == "+" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
-            return literal_value(tokens.get(1..)?, affinity, false);
+        // A blob after a sign: SQLite drops a unary plus before a literal, so `+X'41'` is still
+        // the blob, and a unary minus is the number at the start of the blob's bytes, negated.
+        if value.eq_ignore_ascii_case("X")
+            && let Some(quoted) = tokens.get(2).filter(|quoted| quoted.starts_with('\''))
+        {
+            let bytes = hex_blob_bytes(quoted)?;
+            if token == "-" {
+                return negated_blob_default(&bytes, affinity);
+            }
+            return Some(blob_value(&bytes, bytes.len()));
         }
         // Unary minus reads a blob as a number, so `-X'32'` is -2 and `-X'41'` is 0.
         if token == "-" && value.eq_ignore_ascii_case("X") && tokens.get(2).is_some_and(|quoted| quoted.starts_with('\'')) {
@@ -1640,6 +1668,85 @@ fn nonfinite_real_text(n: f64) -> &'static str {
     } else {
         "Inf"
     }
+}
+
+/// A `-X'…'` default: SQLite negates the number at the start of the blob's bytes (`X'3132'` is
+/// 12, so `-X'3132'` is -12) and reads the result with the column's affinity. A blob whose bytes
+/// hold no number at all is 0 (`X'41'` is `A`, so `-X'41'` is 0).
+fn negated_blob_default(bytes: &[u8], affinity: Affinity) -> Option<CellValue> {
+    let Some(number) = blob_leading_number(bytes) else {
+        // SQLite coerces a blob with no number at all to 0.
+        return Some(integer_default(0, affinity));
+    };
+    // An integer spelling keeps its exact value, which a REAL can't hold past 2^53.
+    if let Ok(n) = number.parse::<i64>()
+        && let Some(negated) = n.checked_neg()
+    {
+        return Some(integer_default(negated, affinity));
+    }
+    // A number with a fraction or exponent, an integer past 64 bits, or the negation of
+    // `-9223372036854775808` (2^63, which SQLite keeps as a REAL).
+    let value = number.parse::<f64>().ok()?;
+    // Before negating, SQLite's numeric scan takes a whole REAL as an INTEGER only inside
+    // [-2^51, 2^51) (`sqlite3RealSameAsInt`): `X'342E30'` (4.0) is -4, `2251799813685248.0` stays a REAL.
+    const EXACT: f64 = 2_251_799_813_685_248.0;
+    if value.fract() == 0.0 && (-EXACT..EXACT).contains(&value) {
+        return Some(integer_default(-(value as i64), affinity));
+    }
+    let negated = -value;
+    match affinity {
+        // A TEXT column keeps SQLite's spelling of an infinity, as other number literals here do.
+        Affinity::Text => Some(text_value(real_text(negated).as_bytes())),
+        // NUMERIC affinity still makes a whole REAL an INTEGER when it fits strictly inside 64 bits.
+        Affinity::Numeric if negated.fract() == 0.0 && negated > i64::MIN as f64 && negated < i64::MAX as f64 => Some(CellValue::Int(negated as i64)),
+        _ => finite(CellValue::Real(negated)),
+    }
+}
+
+/// The longest number at the start of a blob's bytes, as SQLite's numeric scan reads one: SQL's
+/// whitespace, an optional sign, digits with an optional fraction, and an exponent that needs
+/// digits of its own. The scan stops at the first other byte, so `X'3132AB'` is 12; `None` when
+/// the bytes hold no digit at all, which SQLite reads as 0 (`X'FF'` is 0).
+fn blob_leading_number(bytes: &[u8]) -> Option<&str> {
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(|byte| matches!(*byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')) {
+        i = i.saturating_add(1);
+    }
+    let start = i;
+    if bytes.get(i).is_some_and(|byte| matches!(*byte, b'+' | b'-')) {
+        i = i.saturating_add(1);
+    }
+    let mut digits = false;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i = i.saturating_add(1);
+        digits = true;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i = i.saturating_add(1);
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i = i.saturating_add(1);
+            digits = true;
+        }
+    }
+    // An `e` with no digits after it is not part of the number: `X'3165'` is 1.
+    if digits && bytes.get(i).is_some_and(|byte| matches!(*byte, b'e' | b'E')) {
+        let mut end = i.saturating_add(1);
+        if bytes.get(end).is_some_and(|byte| matches!(*byte, b'+' | b'-')) {
+            end = end.saturating_add(1);
+        }
+        let exponent = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end = end.saturating_add(1);
+        }
+        if end > exponent {
+            i = end;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    // The scan holds only ASCII; the blob's other bytes need not be text at all.
+    std::str::from_utf8(bytes.get(start..i)?).ok()
 }
 
 /// A REAL as SQLite writes it into a TEXT column (`%!.15g`): 15 significant digits, a decimal
@@ -1860,8 +1967,9 @@ fn hex_integer(token: &str) -> Option<i64> {
     if negative { n.checked_neg() } else { Some(n) }
 }
 
-/// A single literal wrapped in one pair of parentheses, such as `(5)` or `('text')`. A
-/// parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown, as do nested parentheses.
+/// A single literal wrapped in one pair of parentheses, such as `(5)`, `('text')` or `(+X'41')`.
+/// A parenthesized expression (`(5 + 1)`, `(lower('A'))`) stays unknown, as do nested
+/// parentheses.
 fn parenthesized_literal(tokens: &[&str], affinity: Affinity) -> Option<CellValue> {
     let mut depth = 0usize;
     let mut close = None;
@@ -1882,6 +1990,8 @@ fn parenthesized_literal(tokens: &[&str], affinity: Affinity) -> Option<CellValu
     match inside {
         [one] => literal_value(&[*one], affinity, false),
         [sign, _] if matches!(*sign, "+" | "-") || (*sign).eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
+        // A signed blob keeps its quoted hex beside the `X`, so it takes two tokens after the sign.
+        [sign, hex, _] if matches!(*sign, "+" | "-") && hex.eq_ignore_ascii_case("X") => literal_value(inside, affinity, false),
         _ => None,
     }
 }
