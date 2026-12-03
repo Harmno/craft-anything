@@ -686,6 +686,10 @@ been run live.
       text reads as exactly that type (an integer for an integer field, a float for a number
       field). Optional fields in `anyOf`/`oneOf` alternatives follow their referenced object.
       Everything else stays as sent and gets the existing refusal with its pointer. — PR #1842
+- [x] A number field whose schema is only `anyOf`/`oneOf` alternatives with no `type` beside them
+      (`anyOf: [integer, null]`, common in plugin schemas) takes a number written as text too: such
+      a schema allowed text only when no alternative listed a type, not whenever it had no `type`
+      — claimed: Agapenordev, branch bugfix/r5.4-params-anyof-numbers
 - [ ] Find how each local server is told its context size and set it, or stop with a plain message
       when the prompt won't fit. We assume 24k and send no `num_ctx`, which an OpenAI-style endpoint
       may ignore anyway; LM Studio refused a 12.6k prompt on its 8k default (#73). Ollama 0.40.15
