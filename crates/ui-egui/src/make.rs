@@ -675,7 +675,7 @@ pub fn status_shown(app: &CraftApp, ws: &craft_anything_engine::workspace::Works
     let s = ws.manifest.status;
     let (label, look) = if app.asking.contains(&ws.root) {
         ("Needs you", Status::NeedsYou)
-    } else if app.runs.position(&ws.root).is_some() {
+    } else if app.queue_position_for(ws).is_some() {
         ("Waiting", s)
     } else if crate::project::interrupted(app, ws) {
         ("Interrupted", Status::NeedsYou)
