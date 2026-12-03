@@ -41,7 +41,7 @@ const UNUSED: u32 = 0x20;
 const SEPARATE_FILE: u32 = 0x100;
 const OPTIONAL: u32 = 0x800;
 const SIZE_64: u32 = 0x2000;
-const MEMORY_MAPPED: u32 = 0x4000;
+const MEMORY_MAPPED: u32 = 0x1000;
 
 /// One export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -408,6 +408,16 @@ pub fn layout(pixel_format: &str) -> Option<Layout> {
 mod tests {
     use super::*;
     use craft_anything_testkit::games::unreal_texture_package;
+
+    #[test]
+    fn a_memory_mapped_payload_is_read_from_its_own_file() {
+        let file = |flags| match placed(SEPARATE_FILE | flags, 0, 0, 1) {
+            MipData::File { extension, .. } => extension,
+            _ => "",
+        };
+        assert_eq!(file(MEMORY_MAPPED), "m.ubulk");
+        assert_eq!(file(0x4000), "ubulk", "a payload kept twice isn't a memory-mapped one");
+    }
 
     #[test]
     fn reads_a_cooked_texture_package() {
