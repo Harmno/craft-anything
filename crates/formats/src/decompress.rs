@@ -280,9 +280,67 @@ pub(crate) fn lzma_zip(input: &[u8], expected_size: u64, has_end_marker: bool, m
     }
 }
 
-/// Decompress a bzip2 stream, producing at most `max_out` bytes.
+/// Most places a following stream's header is tried at before the rest is read as one stream: a
+/// real boundary is the first header after a stream, so only hostile input needs more.
+const BZIP2_STREAM_TRIES: usize = 8;
+
+/// Decompress every concatenated bzip2 stream (pbzip2 writes one per chunk, and `bzip2 -d` reads
+/// them all), producing at most `max_out` bytes in total. The decoder stops at the end of the first
+/// stream without saying where it ended; a stream ends on a byte, and the next begins with its
+/// header, so each stream is the input up to the next header that decodes whole.
 pub fn bzip2(input: &[u8], max_out: u64) -> Result<Vec<u8>, DecompressError> {
-    read_capped(bzip2_rs::DecoderReader::new(input), cap_of(max_out))
+    bzip2_streams(input, max_out).map(|(out, _)| out)
+}
+
+/// [`bzip2`], also giving where each stream after the first began in `input`, so a scan that found
+/// those headers as regions of their own can tell they were read already.
+pub fn bzip2_streams(input: &[u8], max_out: u64) -> Result<(Vec<u8>, Vec<usize>), DecompressError> {
+    let cap = cap_of(max_out);
+    let mut out = Vec::new();
+    let mut starts = Vec::new();
+    let mut rest = input;
+    loop {
+        let left = cap.saturating_sub(out.len());
+        let stream = bzip2_stream_starts(rest).take(BZIP2_STREAM_TRIES).find_map(|at| {
+            let before = rest.get(..at)?;
+            // The decoder ignores what follows a stream, so a header only joins on where the
+            // stream before it actually ended: separate streams with other data between stay apart.
+            if !ends_a_bzip2_stream(before) {
+                return None;
+            }
+            let part = read_capped(bzip2_rs::DecoderReader::new(before), left);
+            // A size-limit stop is the answer; a header inside compressed data just doesn't decode.
+            if part == Err(DecompressError::TooLarge) { Some((at, part)) } else { part.ok().map(|p| (at, Ok(p))) }
+        });
+        let Some((at, part)) = stream else {
+            // The last stream (or the only one): anything after its end is left alone, as before.
+            out.extend(read_capped(bzip2_rs::DecoderReader::new(rest), left)?);
+            return Ok((out, starts));
+        };
+        out.extend(part?);
+        rest = rest.get(at..).unwrap_or_default();
+        starts.push(input.len() - rest.len());
+    }
+}
+
+/// `data` ends where a bzip2 stream does: its end-of-stream marker and combined CRC, then up to 7
+/// zero bits of padding to the byte.
+fn ends_a_bzip2_stream(data: &[u8]) -> bool {
+    const END: u128 = 0x1772_4538_5090;
+    let Some(tail) = data.len().checked_sub(11).and_then(|from| data.get(from..)) else { return false };
+    let bits = tail.iter().fold(0u128, |v, &b| (v << 8) | u128::from(b));
+    (0..8).any(|pad| bits & ((1 << pad) - 1) == 0 && (bits >> (pad + 32)) & 0xFFFF_FFFF_FFFF == END)
+}
+
+/// Where another bzip2 stream may start after the first byte: `BZh`, a level digit, then a block's
+/// or the end-of-stream marker (an empty stream).
+fn bzip2_stream_starts(input: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    const BLOCK: [u8; 6] = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59];
+    const END: [u8; 6] = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90];
+    input.windows(10).enumerate().skip(1).filter_map(|(at, w)| {
+        let (head, marker) = w.split_at(4);
+        (head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) && (marker == BLOCK || marker == END)).then_some(at)
+    })
 }
 
 /// Decompress a Zstandard stream, producing at most `max_out` bytes.
@@ -531,6 +589,34 @@ mod tests {
         compressed.truncate(compressed.len() - 5);
         assert_eq!(lzma(&compressed, 64), Err(DecompressError::TooLarge));
         assert_eq!(lzma(&compressed, plain.len() as u64), Err(DecompressError::Corrupt));
+    }
+
+    /// `b"first stream\n"`, `b"second stream\n"` and `b""`, each compressed on its own by Python
+    /// 3.13's `bz2.compress`: concatenated as pbzip2 writes them.
+    const BZ_FIRST: &str = "425a68393141592653592a045d3800000251800010400023221c002000310030201a62730b4908271e2ee48a70a1205408ba70";
+    const BZ_SECOND: &str = "425a683931415926535984529094000005d180001040002e039c0020002200d0d040d0340504bd384f1e1e2ee48a70a12108a52128";
+    const BZ_EMPTY: &str = "425a683917724538509000000000";
+
+    /// Every concatenated stream is read, as `bzip2 -d` does, within one output budget; a header
+    /// that turns up inside compressed data doesn't cut a stream short.
+    #[test]
+    fn bzip2_reads_every_concatenated_stream() {
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let (first, second, empty) = (hex(BZ_FIRST), hex(BZ_SECOND), hex(BZ_EMPTY));
+        let joined = [first.clone(), empty.clone(), second.clone(), first.clone()].concat();
+        assert_eq!(bzip2(&joined, 1 << 20).unwrap(), b"first stream\nsecond stream\nfirst stream\n");
+        assert_eq!(bzip2(&joined, 20), Err(DecompressError::TooLarge), "the budget covers all streams together");
+        // A header spliced into the middle of a stream is tried and fails; the damage is still reported.
+        let mut fake = fx::BZIP2_FIXTURE.to_vec();
+        let mid = fake.len() / 2;
+        fake.splice(mid..mid, b"BZh91AY&SY".iter().copied());
+        assert!(bzip2(&fake, 1 << 20).is_err(), "a damaged stream is still damaged");
+        assert_eq!(bzip2(&[fx::BZIP2_FIXTURE, &second].concat(), 1 << 20).unwrap(), [fx::BZIP2_PLAIN, b"second stream\n"].concat());
+        // Two streams with other data between them are separate regions, not one stream.
+        let apart = [first.clone(), vec![0; 16], second.clone()].concat();
+        assert_eq!(bzip2_streams(&apart, 1 << 20).unwrap(), (b"first stream\n".to_vec(), vec![]));
+        let adjacent = [first.clone(), second.clone()].concat();
+        assert_eq!(bzip2_streams(&adjacent, 1 << 20).unwrap(), (b"first stream\nsecond stream\n".to_vec(), vec![first.len()]));
     }
 
     #[test]
