@@ -13,6 +13,7 @@
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::fs::write_atomic;
 use craft_anything_platform::process::Cancel;
+use craft_anything_platform::retry;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -300,6 +301,41 @@ fn manual_proxy(server: &str, bypass: &str) -> Option<ureq::Proxy> {
     proxy.build().ok()
 }
 
+/// A request that failed before the download started. A signal on this computer (EINTR) isn't a
+/// server or connection failure, and downloading again is safe because the file is written beside
+/// its destination first.
+fn download_error(url: &str, e: ureq::Error) -> ToolError {
+    if let ureq::Error::Io(io) = &e
+        && retry::interrupted(io)
+    {
+        return interrupted_download(url, io);
+    }
+    if matches!(e, ureq::Error::RequireHttpsOnly(_)) {
+        // This error contains the redirect URI, which can carry a signed query or credentials.
+        return ToolError::new(ErrorCode::EngineMissing, "The engine download redirected to HTTP and was refused.")
+            .with_remediation("The download source must keep every redirect on HTTPS.");
+    }
+    let code = if matches!(e, ureq::Error::Timeout(_)) { ErrorCode::TimedOut } else { ErrorCode::EngineMissing };
+    ToolError::new(code, format!("Couldn't download {url}: {e}")).with_remediation("Check your internet connection and try again.")
+}
+
+/// A download cut short by a signal on this computer says so: it is not a broken server or
+/// connection, and asking again is safe.
+fn interrupted_download(url: &str, e: &std::io::Error) -> ToolError {
+    ToolError::new(ErrorCode::ProgramFailed, format!("The download from {url} was interrupted: {e}"))
+        .with_remediation("A signal on this computer cut the download short, not the server. Try again: downloading is safe to repeat.")
+        .with_details(serde_json::json!({"interrupted": true}))
+}
+
+/// A body read that failed. A signal isn't a broken connection; every other error keeps the old
+/// reading.
+fn download_read_error(url: &str, e: std::io::Error) -> ToolError {
+    if retry::interrupted(&e) {
+        return interrupted_download(url, &e);
+    }
+    ToolError::new(ErrorCode::EngineMissing, format!("The download broke off: {e}"))
+}
+
 fn download_with_agent(
     url: &str,
     sink: &mut dyn Write,
@@ -308,15 +344,7 @@ fn download_with_agent(
     progress: &dyn Fn(u64, Option<u64>),
     agent: &ureq::Agent,
 ) -> Result<u64, ToolError> {
-    let resp = agent.get(url).call().map_err(|e| {
-        if matches!(e, ureq::Error::RequireHttpsOnly(_)) {
-            // This error contains the redirect URI, which can carry a signed query or credentials.
-            return ToolError::new(ErrorCode::EngineMissing, "The engine download redirected to HTTP and was refused.")
-                .with_remediation("The download source must keep every redirect on HTTPS.");
-        }
-        let code = if matches!(e, ureq::Error::Timeout(_)) { ErrorCode::TimedOut } else { ErrorCode::EngineMissing };
-        ToolError::new(code, format!("Couldn't download {url}: {e}")).with_remediation("Check your internet connection and try again.")
-    })?;
+    let resp = agent.get(url).call().map_err(|e| download_error(url, e))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(status_error(status, url));
@@ -330,7 +358,7 @@ fn download_with_agent(
         if cancel.is_some_and(|c| c()) {
             return Err(ToolError::cancelled());
         }
-        let n = reader.read(&mut chunk).map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The download broke off: {e}")))?;
+        let n = reader.read(&mut chunk).map_err(|e| download_read_error(url, e))?;
         if n == 0 {
             break;
         }

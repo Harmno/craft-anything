@@ -193,6 +193,38 @@ fn an_untrusted_certificate_is_still_refused() {
     assert_eq!(https.seen.load(Ordering::SeqCst), 0);
 }
 
+/// A signal that cuts a download short is not a broken server or connection: say interrupted,
+/// keep that in the details, and say asking again is safe.
+#[test]
+fn an_interrupted_download_is_not_a_broken_connection() {
+    let cut = || std::io::Error::from(std::io::ErrorKind::Interrupted);
+    for error in
+        [download_error("https://example.invalid/engine.zip", ureq::Error::Io(cut())), download_read_error("https://example.invalid/engine.zip", cut())]
+    {
+        assert_eq!(error.code, ErrorCode::ProgramFailed, "{error:?}");
+        assert!(error.message.contains("interrupted"), "{error:?}");
+        assert!(!error.message.contains("broke off") && !error.message.contains("Couldn't download"), "{error:?}");
+        assert_eq!(error.details.as_ref().and_then(|d| d.get("interrupted")).and_then(serde_json::Value::as_bool), Some(true));
+        assert!(error.remediation.as_deref().is_some_and(|r| r.contains("safe to repeat")), "{error:?}");
+    }
+}
+
+/// Other failures keep their reading: a reset is a broken connection, and a request that never
+/// reached the server isn't reported as a signal.
+#[test]
+fn other_download_failures_keep_their_reading() {
+    let reset = download_read_error("https://example.invalid/engine.zip", std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+    assert_eq!(reset.code, ErrorCode::EngineMissing, "{reset:?}");
+    assert!(reset.message.contains("broke off"), "{reset:?}");
+    assert!(reset.details.is_none(), "{reset:?}");
+    let failed = download_error("https://example.invalid/engine.zip", ureq::Error::ConnectionFailed);
+    assert_eq!(failed.code, ErrorCode::EngineMissing, "{failed:?}");
+    assert!(failed.message.contains("Couldn't download"), "{failed:?}");
+    let slow = download_error("https://example.invalid/engine.zip", ureq::Error::Timeout(ureq::Timeout::RecvBody));
+    assert_eq!(slow.code, ErrorCode::TimedOut, "{slow:?}");
+    assert!(slow.message.contains("Couldn't download"), "{slow:?}");
+}
+
 /// Windows' manual proxy setting, as the registry keeps it (#1827).
 #[test]
 fn a_manual_system_proxy_is_read_as_windows_writes_it() {
