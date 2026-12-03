@@ -3133,6 +3133,8 @@ Owner: open · Status: in progress
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
 
+- [x] Triage of a file with no target kind of its own (a squashfs or ext image, an `.xz`, `.bz2` or `.gz` stream, a firmware dump) suggests `firmware_regions_list` beside the raw bytes, since that scan reads all of them; it used to suggest only the raw bytes
+      — claimed: Agapenordev, branch bugfix/r3.11-triage-suggests-firmware-scan
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
