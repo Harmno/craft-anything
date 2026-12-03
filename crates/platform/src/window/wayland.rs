@@ -55,10 +55,17 @@ fn int(v: &Value, key: &str) -> Option<i64> {
 }
 
 /// Hyprland: `hyprctl clients -j` and `hyprctl monitors -j`. A window is shown when it's mapped,
-/// not hidden and on a workspace a monitor shows.
-fn hyprland(clients: &Value, monitors: &Value) -> (Vec<Placed>, Option<Layout>) {
-    let monitors = monitors.as_array().map(Vec::as_slice).unwrap_or_default();
-    let shown: Vec<i64> = monitors.iter().filter_map(|m| m.pointer("/activeWorkspace/id").and_then(Value::as_i64)).collect();
+/// not hidden and on a workspace a monitor shows (its active one, or an open special workspace);
+/// without the monitors, which workspaces are shown isn't known and isn't checked.
+fn hyprland(clients: &Value, monitors: Option<&Value>) -> (Vec<Placed>, Option<Layout>) {
+    let known = monitors.is_some();
+    let monitors = monitors.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let shown: Vec<i64> = monitors
+        .iter()
+        .flat_map(|m| [m.pointer("/activeWorkspace/id"), m.pointer("/specialWorkspace/id")])
+        .filter_map(|id| id.and_then(Value::as_i64))
+        .filter(|id| *id != 0)
+        .collect();
     let placed = clients
         .as_array()
         .map(Vec::as_slice)
@@ -67,7 +74,7 @@ fn hyprland(clients: &Value, monitors: &Value) -> (Vec<Placed>, Option<Layout>) 
         .filter_map(|c| {
             let at = c.get("at")?.as_array()?;
             let size = c.get("size")?.as_array()?;
-            let on_screen = c.pointer("/workspace/id").and_then(Value::as_i64).is_some_and(|w| shown.contains(&w));
+            let on_screen = !known || c.pointer("/workspace/id").and_then(Value::as_i64).is_some_and(|w| shown.contains(&w));
             Some(Placed {
                 candidate: Candidate {
                     pid: int(c, "pid").and_then(|p| u32::try_from(p).ok()),
@@ -84,14 +91,17 @@ fn hyprland(clients: &Value, monitors: &Value) -> (Vec<Placed>, Option<Layout>) 
         .collect();
     let layout = layout(monitors.iter().filter_map(|m| {
         let scale = m.get("scale").and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(1.0);
-        Some((int(m, "x")?, int(m, "y")?, (int(m, "width")? as f64 / scale).round() as i64))
+        // Transforms 1, 3, 5 and 7 turn the monitor a quarter: its height runs across.
+        let turned = int(m, "transform").is_some_and(|t| t % 2 == 1);
+        let across = if turned { int(m, "height")? } else { int(m, "width")? };
+        Some((int(m, "x")?, int(m, "y")?, (across as f64 / scale).round() as i64))
     }));
     (placed, layout)
 }
 
 /// Sway: `swaymsg -t get_tree` and `swaymsg -t get_outputs`, where every window's `rect` is in
 /// the layout's logical pixels.
-fn sway(tree: &Value, outputs: &Value) -> (Vec<Placed>, Option<Layout>) {
+fn sway(tree: &Value, outputs: Option<&Value>) -> (Vec<Placed>, Option<Layout>) {
     let mut placed = Vec::new();
     let mut stack = vec![tree];
     while let Some(node) = stack.pop() {
@@ -117,10 +127,16 @@ fn sway(tree: &Value, outputs: &Value) -> (Vec<Placed>, Option<Layout>) {
         });
     }
     let layout = layout(
-        outputs.as_array().map(Vec::as_slice).unwrap_or_default().iter().filter(|o| o.get("active").and_then(Value::as_bool).unwrap_or(true)).filter_map(|o| {
-            let r = o.get("rect")?;
-            Some((int(r, "x")?, int(r, "y")?, int(r, "width")?))
-        }),
+        outputs
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|o| o.get("active").and_then(Value::as_bool).unwrap_or(true))
+            .filter_map(|o| {
+                let r = o.get("rect")?;
+                Some((int(r, "x")?, int(r, "y")?, int(r, "width")?))
+            }),
     );
     (placed, layout)
 }
@@ -130,8 +146,8 @@ fn layout(screens: impl Iterator<Item = (i64, i64, i64)>) -> Option<Layout> {
     let screens: Vec<_> = screens.collect();
     let left = screens.iter().map(|s| s.0).min()?;
     let top = screens.iter().map(|s| s.1).min()?;
-    let right = screens.iter().map(|s| s.0 + s.2).max()?;
-    Some(Layout { x: i32::try_from(left).ok()?, y: i32::try_from(top).ok()?, width: u32::try_from(right - left).ok()? })
+    let right = screens.iter().map(|s| s.0.checked_add(s.2)).collect::<Option<Vec<_>>>()?.into_iter().max()?;
+    Some(Layout { x: i32::try_from(left).ok()?, y: i32::try_from(top).ok()?, width: u32::try_from(right.checked_sub(left)?).ok()? })
 }
 
 /// Ask the compositor where windows are, when it says: Hyprland, then Sway.
@@ -144,10 +160,12 @@ fn windows() -> Option<(Vec<Placed>, Option<Layout>)> {
         serde_json::from_slice(&out.stdout).ok()
     };
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        return Some(hyprland(&json("hyprctl", &["clients", "-j"])?, &json("hyprctl", &["monitors", "-j"])?));
+        let clients = json("hyprctl", &["clients", "-j"])?;
+        return Some(hyprland(&clients, json("hyprctl", &["monitors", "-j"]).as_ref()));
     }
     if std::env::var_os("SWAYSOCK").is_some() {
-        return Some(sway(&json("swaymsg", &["-t", "get_tree"])?, &json("swaymsg", &["-t", "get_outputs"])?));
+        let tree = json("swaymsg", &["-t", "get_tree"])?;
+        return Some(sway(&tree, json("swaymsg", &["-t", "get_outputs"]).as_ref()));
     }
     None
 }
@@ -155,16 +173,41 @@ fn windows() -> Option<(Vec<Placed>, Option<Layout>)> {
 /// The portal's picture of the whole screen, as PNG bytes. The file the portal saved for us is
 /// removed once read.
 fn screenshot() -> Result<Vec<u8>, ToolError> {
+    let conn = zbus::blocking::Connection::session().map_err(portal_missing)?;
+    let sender = conn.unique_name().map(|n| n.trim_start_matches(':').replace('.', "_")).ok_or_else(|| portal_missing("no name on the session bus"))?;
+    let token =
+        format!("craft_anything_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    let request = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
     // The portal can wait for the person (a permission question), so it's asked on a thread of its
     // own and waited for with a deadline.
-    std::thread::spawn(move || {
-        let _ = tx.send(ask_portal());
-    });
-    let uri = rx.recv_timeout(ANSWER).map_err(|_| {
-        ToolError::new(ErrorCode::TimedOut, "The desktop didn't answer the screenshot request in time.")
-            .with_remediation("If the desktop asked whether to allow screenshots, allow it and try again.")
-    })??;
+    {
+        let (conn, request, abandoned) = (conn.clone(), request.clone(), abandoned.clone());
+        std::thread::spawn(move || {
+            let answer = ask_portal(&conn, &request, &token);
+            // An answer that comes after the deadline still saved a file: remove it.
+            if abandoned.load(std::sync::atomic::Ordering::SeqCst)
+                && let Ok(uri) = &answer
+                && let Some(path) = uri.strip_prefix("file://").map(percent_decoded)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = tx.send(answer);
+        });
+    }
+    let uri = match rx.recv_timeout(ANSWER) {
+        Ok(answer) => answer?,
+        Err(_) => {
+            abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Close the request, so the desktop stops asking the person.
+            if let Ok(r) = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", request.as_str(), "org.freedesktop.portal.Request") {
+                let _: Result<(), _> = r.call("Close", &());
+            }
+            return Err(ToolError::new(ErrorCode::TimedOut, "The desktop didn't answer the screenshot request in time.")
+                .with_remediation("If the desktop asked whether to allow screenshots, allow it and try again."));
+        }
+    };
     let path = uri
         .strip_prefix("file://")
         .map(percent_decoded)
@@ -197,25 +240,17 @@ fn percent_decoded(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// One non-interactive Screenshot request; the URI of the picture it saved.
-fn ask_portal() -> Result<String, ToolError> {
+/// One Screenshot request without customization (the desktop may still ask for permission),
+/// answered at `request`; the URI of the picture it saved.
+fn ask_portal(conn: &zbus::blocking::Connection, request: &str, token: &str) -> Result<String, ToolError> {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value as Variant};
-    let conn = zbus::blocking::Connection::session().map_err(portal_missing)?;
-    let sender = conn.unique_name().map(|n| n.trim_start_matches(':').replace('.', "_")).ok_or_else(|| portal_missing("no name on the session bus"))?;
-    let token = format!("craft_anything_{}", std::process::id());
     // Listen for the answer before asking, so a quick one isn't missed.
-    let request = zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        format!("/org/freedesktop/portal/desktop/request/{sender}/{token}"),
-        "org.freedesktop.portal.Request",
-    )
-    .map_err(portal_missing)?;
+    let request = zbus::blocking::Proxy::new(conn, "org.freedesktop.portal.Desktop", request, "org.freedesktop.portal.Request").map_err(portal_missing)?;
     let mut answers = request.receive_signal("Response").map_err(portal_missing)?;
-    let portal = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot")
+    let portal = zbus::blocking::Proxy::new(conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot")
         .map_err(portal_missing)?;
     let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-    options.insert("handle_token", Variant::from(token.as_str()));
+    options.insert("handle_token", Variant::from(token));
     options.insert("interactive", Variant::from(false));
     let _handle: OwnedObjectPath =
         portal.call("Screenshot", &("", options)).map_err(|e| ToolError::new(ErrorCode::ProgramFailed, format!("The screenshot portal refused: {e}")))?;
@@ -229,7 +264,10 @@ fn ask_portal() -> Result<String, ToolError> {
             .ok_or_else(|| ToolError::new(ErrorCode::ProgramFailed, "The screenshot portal answered without a picture.")),
         1 => Err(ToolError::new(ErrorCode::NoPermission, "The screenshot was refused on this desktop.")
             .with_remediation("Allow Craft Anything to take screenshots when the desktop asks, then run this again.")),
-        _ => Err(ToolError::new(ErrorCode::ProgramFailed, "The screenshot portal couldn't take the picture.")),
+        // Some desktops answer a refusal this way too, so the person is told to check.
+        _ => Err(ToolError::new(ErrorCode::ProgramFailed, "The screenshot portal couldn't take the picture.").with_remediation(
+            "If the desktop asked whether to allow screenshots and it was refused, allow it in the desktop's privacy settings and run this again.",
+        )),
     }
 }
 
@@ -256,7 +294,7 @@ fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ToolError> {
 /// picture's own; `None` when none of it is in the picture.
 fn crop(width: u32, height: u32, rgba: &[u8], layout: Layout, w: &Placed) -> Option<(u32, u32, Vec<u8>)> {
     let scale = f64::from(width) / f64::from(layout.width.max(1));
-    let px = |v: i32, origin: i32| (f64::from(v - origin) * scale).round() as i64;
+    let px = |v: i32, origin: i32| ((i64::from(v) - i64::from(origin)) as f64 * scale).round() as i64;
     let (left, top) = (px(w.x, layout.x).max(0), px(w.y, layout.y).max(0));
     let right = (px(w.x, layout.x) + (f64::from(w.candidate.width) * scale).round() as i64).min(i64::from(width));
     let bottom = (px(w.y, layout.y) + (f64::from(w.candidate.height) * scale).round() as i64).min(i64::from(height));
@@ -274,17 +312,37 @@ fn crop(width: u32, height: u32, rgba: &[u8], layout: Layout, w: &Placed) -> Opt
 
 /// Picture the program's window: the compositor finds it, the portal pictures the screen and the
 /// picture is cut to it. Without a compositor that says where windows are, the whole screen.
+/// The window would be pictured where it was, so the compositor is asked again after the picture:
+/// a window that moved meanwhile is pictured again, a few times at most.
 pub(super) fn capture(pid: u32, app_name: Option<&str>) -> Result<WindowShot, ToolError> {
-    let found = windows();
-    let chosen = match &found {
-        Some((placed, _)) => {
-            let candidates: Vec<Candidate> = placed.iter().map(|p| p.candidate.clone()).collect();
-            Some(choose(&candidates, pid, app_name).and_then(|i| placed.get(i)).cloned().ok_or_else(no_window)?)
-        }
-        None => None,
+    let find = || -> Result<Option<(Placed, Option<Layout>)>, ToolError> {
+        let Some((placed, layout)) = windows() else { return Ok(None) };
+        let candidates: Vec<Candidate> = placed.iter().map(|p| p.candidate.clone()).collect();
+        let chosen = choose(&candidates, pid, app_name).and_then(|i| placed.get(i)).cloned().ok_or_else(no_window)?;
+        Ok(Some((chosen, layout)))
     };
-    let (width, height, rgba) = decode(&screenshot()?)?;
-    match (chosen, found.and_then(|(_, l)| l)) {
+    let same = |a: &Option<(Placed, Option<Layout>)>, b: &Option<(Placed, Option<Layout>)>| match (a, b) {
+        (None, None) => true,
+        (Some((p, l)), Some((q, m))) => (p.x, p.y, p.candidate.width, p.candidate.height) == (q.x, q.y, q.candidate.width, q.candidate.height) && l == m,
+        _ => false,
+    };
+    for _ in 0..MOVES {
+        let before = find()?;
+        let (width, height, rgba) = decode(&screenshot()?)?;
+        if !same(&before, &find()?) {
+            continue;
+        }
+        return cut(before, width, height, rgba);
+    }
+    Err(ToolError::new(ErrorCode::ProgramFailed, "The program's window kept moving while it was pictured.")
+        .with_remediation("Leave the window still and try again."))
+}
+
+/// Times a window that moved while it was pictured is pictured again.
+const MOVES: usize = 3;
+
+fn cut(found: Option<(Placed, Option<Layout>)>, width: u32, height: u32, rgba: Vec<u8>) -> Result<WindowShot, ToolError> {
+    match found.map(|(w, l)| (Some(w), l)).unwrap_or((None, None)) {
         (Some(w), Some(layout)) => {
             let (cw, ch, cut) = crop(width, height, &rgba, layout, &w)
                 .ok_or_else(|| ToolError::new(ErrorCode::NotFound, "The program's window is off the screen, so it can't be pictured."))?;
@@ -306,10 +364,20 @@ mod tests {
             {"at": [0, 0], "size": [1920, 1080], "pid": 42, "class": "game", "title": "Other", "mapped": true, "hidden": false, "workspace": {"id": 3}}
         ]);
         let monitors = json!([{"x": 0, "y": 0, "width": 3840, "scale": 2.0, "activeWorkspace": {"id": 1}}]);
-        let (placed, layout) = hyprland(&clients, &monitors);
+        let (placed, layout) = hyprland(&clients, Some(&monitors));
         assert_eq!(layout, Some(Layout { x: 0, y: 0, width: 1920 }), "a scaled monitor is laid out in logical pixels");
         let candidates: Vec<Candidate> = placed.iter().map(|p| p.candidate.clone()).collect();
         assert_eq!(choose(&candidates, 42, None), Some(0), "the window on a workspace no monitor shows isn't chosen, though it's larger");
+
+        let special = json!([{"x": 0, "y": 0, "width": 1080, "height": 1920, "transform": 1, "activeWorkspace": {"id": 1}, "specialWorkspace": {"id": -98}}]);
+        let clients =
+            json!([{"at": [0, 0], "size": [300, 300], "pid": 7, "class": "g", "title": "G", "mapped": true, "hidden": false, "workspace": {"id": -98}}]);
+        let (placed, layout) = hyprland(&clients, Some(&special));
+        assert!(placed[0].candidate.shown, "a window on an open special workspace is shown");
+        assert_eq!(layout.map(|l| l.width), Some(1920), "a monitor turned a quarter is as wide as it is high");
+        let (placed, layout) = hyprland(&clients, None);
+        assert!(placed[0].candidate.shown && layout.is_none(), "without the monitors the window is still found");
+        assert!(super::layout([(i64::MAX, 0, 1)].into_iter()).is_none(), "an output past the end of the numbers is refused, not overflowed");
     }
 
     #[test]
@@ -317,7 +385,7 @@ mod tests {
         let tree = json!({"nodes": [{"nodes": [{"pid": 7, "app_id": "foot", "name": "term", "visible": true, "rect": {"x": 10, "y": 20, "width": 300, "height": 200}}],
                            "floating_nodes": [{"pid": 8, "window_properties": {"class": "Game"}, "name": "g", "visible": false, "rect": {"x": 0, "y": 0, "width": 50, "height": 50}}]}]});
         let outputs = json!([{"active": true, "rect": {"x": 0, "y": 0, "width": 1280}}, {"active": false, "rect": {"x": 1280, "y": 0, "width": 1920}}]);
-        let (placed, layout) = sway(&tree, &outputs);
+        let (placed, layout) = sway(&tree, Some(&outputs));
         assert_eq!(placed.len(), 2);
         assert!(placed.iter().any(|p| p.candidate.app == "Game" && !p.candidate.shown), "an X window's class, from a floating node");
         assert_eq!(layout.map(|l| l.width), Some(1280), "inactive outputs aren't part of the picture");
@@ -331,6 +399,8 @@ mod tests {
         let (width, height, cut) = crop(8, 4, &rgba, Layout { x: 0, y: 0, width: 4 }, &w).unwrap();
         assert_eq!((width, height), (4, 2));
         assert_eq!(cut[0], 2, "starts at the window's left edge");
+        let far = Placed { x: 1, ..w.clone() };
+        assert!(crop(8, 4, &rgba, Layout { x: i32::MIN, y: 0, width: 4 }, &far).is_none(), "coordinates far apart don't overflow");
         let off = Placed { x: 9, ..w };
         assert!(crop(8, 4, &rgba, Layout { x: 0, y: 0, width: 4 }, &off).is_none(), "a window off the screen has no picture");
     }
