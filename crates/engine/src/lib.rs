@@ -225,6 +225,37 @@ impl Engine {
         &self.registry
     }
 
+    /// Reload `config.toml` if it changed on disk, and for a per-run engine
+    /// ([`Engine::for_a_run`]) pull the app session's latest settings.
+    pub fn reload_settings_if_changed(&self) {
+        let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        self.settle(&mut session);
+        self.sync_settings(&mut session);
+    }
+
+    /// Reload `config.toml` if changed on disk, and for a per-run engine pull the app session's
+    /// latest settings without blocking on a busy app session. Returns whether `session` followed
+    /// the app (always `true` when there is no parent app).
+    fn sync_settings(&self, session: &mut Session) -> bool {
+        match self.app() {
+            Some(app) => match app.try_session() {
+                Some(mut app) => {
+                    app.reload_settings_if_changed();
+                    session.follow(&app);
+                    true
+                }
+                None => {
+                    session.reload_settings_if_changed();
+                    false
+                }
+            },
+            None => {
+                session.reload_settings_if_changed();
+                true
+            }
+        }
+    }
+
     /// Lock the session (recovering from a poisoned lock rather than cascading a panic).
     #[track_caller]
     pub fn session(&self) -> MutexGuard<'_, Session> {
@@ -368,12 +399,10 @@ impl Engine {
             }
         };
         session.label(spec.id);
-        // Never waits: if the app's session is busy, this call goes by what it last saw, except for
-        // approvals (below), which it can't then check.
-        let followed = match self.app() {
-            Some(app) => app.try_session().map(|app| session.follow(&app)).is_some(),
-            None => true,
-        };
+        // Never waits: if the app's session is busy, this call still checks disk for external
+        // settings changes, except for approvals (below), which it can't check without the app.
+        let followed = self.sync_settings(&mut session);
+        let settings_rev_before = session.settings_rev();
         if let Some(keys) = self.asset_keys.keys.lock().unwrap_or_else(PoisonError::into_inner).clone() {
             session.ext.insert(keys);
         }
@@ -434,6 +463,14 @@ impl Engine {
         let output = Self::finished(spec.id, spec.title, invoke(&mut session))?;
         if let ToolOutput::Evidence(ev) = &output {
             session.record((**ev).clone())?;
+        }
+        let pushed = (session.settings_rev() != settings_rev_before).then(|| (session.settings.clone(), session.settings_stamp()));
+        drop(session);
+        if let Some((settings, stamp)) = pushed
+            && let Some(app) = self.app()
+            && let Some(mut app_session) = app.try_session()
+        {
+            app_session.apply_saved_settings(settings, stamp);
         }
         Ok(output)
     }
@@ -804,6 +841,118 @@ mod tests {
             assert_eq!(s.settings.deep_mode, !deep, "the setting is still taken on");
             assert_eq!(s.clean_room(), !deep, "but not by the run");
         }
+    }
+
+    /// #2727: a setting written to config.toml by another process (the builder's MCP server) must
+    /// reach the app's engine and its per-run checks without restarting the app.
+    #[test]
+    fn external_settings_set_reaches_app_run_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.engines.only_configured = true;
+        s.settings.engines.tools.chromium = Some("/nowhere/old-chromium".into());
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let app = Engine::shared(s, Vec::new());
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+
+        let before = run
+            .call("web_site_open", serde_json::json!({"url": "https://example.com"}), CallOptions::new(Caller::Ui).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(before.code, ErrorCode::EngineMissing);
+        assert!(before.message.contains("old-chromium"), "{}", before.message);
+
+        // Simulate the separate `craft-anything-cli mcp` process running `settings_set`.
+        let mut mcp_session = Session::isolated(dir.path());
+        mcp_session.settings = Settings::load_from(&mcp_session.settings_path());
+        mcp_session.refresh_settings_stamp();
+        let mcp = Engine::new(mcp_session);
+        mcp.call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/new-chromium-browser"}), CallOptions::new(Caller::Mcp))
+            .unwrap();
+
+        let after = run
+            .call("web_site_open", serde_json::json!({"url": "https://example.com"}), CallOptions::new(Caller::Ui).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(after.code, ErrorCode::EngineMissing);
+        assert!(after.message.contains("new-chromium-browser"), "{}", after.message);
+        assert!(!after.message.contains("old-chromium"), "{}", after.message);
+        let app_s = app.session();
+        assert_eq!(app_s.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
+        assert!(app_s.settings.engines.only_configured, "runtime-only test flag survives reload");
+    }
+
+    /// #2727: `settings_set` called in-process on a per-run engine (an API builder) must not be
+    /// reverted by the next call's `session.follow(&app)`, even on a same-tick same-length write.
+    #[test]
+    fn in_process_settings_set_on_run_is_not_reverted_by_follow() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.engines.only_configured = true;
+        s.settings.engines.tools.chromium = Some("/nowhere/old-chromium".into());
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let app = Engine::shared(s, Vec::new());
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+
+        run.call("settings_set", serde_json::json!({"key": "engines.tools.chromium", "value": "/nowhere/new-chromium"}), CallOptions::new(Caller::Agent))
+            .unwrap();
+
+        let after = run
+            .call("web_site_open", serde_json::json!({"url": "https://example.com"}), CallOptions::new(Caller::Ui).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(after.code, ErrorCode::EngineMissing);
+        assert!(after.message.contains("new-chromium"), "{}", after.message);
+        assert!(!after.message.contains("old-chromium"), "{}", after.message);
+        assert_eq!(app.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium")));
+    }
+
+    /// Reloading `deep_mode = true` from disk must not flip an already-started Clean room run.
+    #[test]
+    fn external_deep_mode_change_does_not_flip_clean_room_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.deep_mode = false;
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let app = Engine::shared(s, Vec::new());
+        let run = app.for_a_run(|| Session::isolated(dir.path()));
+        assert!(run.session().clean_room());
+
+        let mut mcp_session = Session::isolated(dir.path());
+        mcp_session.settings = Settings::load_from(&mcp_session.settings_path());
+        mcp_session.refresh_settings_stamp();
+        Engine::new(mcp_session).call("settings_set", serde_json::json!({"key": "deep_mode", "value": true}), CallOptions::new(Caller::Mcp)).unwrap();
+
+        run.reload_settings_if_changed();
+        let _ = run.call("core_session_show", Value::Null, CallOptions::new(Caller::Ui)).unwrap();
+        let run_s = run.session();
+        assert!(run_s.settings.deep_mode, "the saved setting was reloaded");
+        assert!(run_s.clean_room(), "the running Clean room build stays Clean room");
+    }
+
+    /// A malformed config.toml on disk leaves the current in-memory settings and the file untouched.
+    #[test]
+    fn malformed_config_toml_keeps_in_memory_settings_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(dir.path());
+        s.settings.engines.only_configured = true;
+        s.settings.engines.tools.chromium = Some("/nowhere/kept-chromium".into());
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let path = s.settings_path();
+        let app = Engine::shared(s, Vec::new());
+
+        let broken = b"not valid toml = = = [broken";
+        std::fs::write(&path, broken).unwrap();
+        app.reload_settings_if_changed();
+
+        let err = app
+            .call("web_site_open", serde_json::json!({"url": "https://example.com"}), CallOptions::new(Caller::Ui).with_consent(Consent::Granted))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::EngineMissing);
+        assert!(err.message.contains("kept-chromium"), "{}", err.message);
+        assert_eq!(app.session().settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/kept-chromium")));
+        assert_eq!(std::fs::read(&path).unwrap(), broken, "the file is neither overwritten nor moved aside");
     }
 
     #[test]
