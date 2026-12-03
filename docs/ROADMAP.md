@@ -861,8 +861,10 @@ Owner: open · Status: todo
       is not retried, since a sent request may already be billed. A GET cut short the same way is
       simply asked again, since repeating it is safe
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-interrupted-ai-call
-- [ ] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
+- [x] The same interrupted-call reading remains in `install.rs`'s download: say interrupted there
       too (the MCP client is covered by #2354 and #2206; fal's paid POST and download by #2426)
+      — an interrupted engine download now says so and asks to try again, and a read cut short
+      mid-download is read again
 - [x] Show the provider's own reason: #369 bought $10 of credit and got only "OpenRouter answered
       400: Provider returned error". Find the reason in the response body and show it — PR #542
 - [x] A Claude build failed with 400 "Invalid `signature` in `thinking` block" once the conversation
