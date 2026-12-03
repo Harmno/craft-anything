@@ -15,8 +15,8 @@
 //!   count, size on disk, offset — 64-bit counts with flag 0x2000; the bytes follow unless the
 //!   payload is elsewhere) and its own size; then a "virtual" flag and the next format name.
 //!
-//! Packages written without property names (unversioned properties, and every Unreal 5 package
-//! in an IoStore container) can't be stepped through property by property without the game's own
+//! Packages written without property names (unversioned properties, as Unreal 5 games are
+//! usually cooked) can't be stepped through property by property without the game's own
 //! type layouts. Their platform data is found instead by what it must look like: the full width
 //! and height, the slice word, the pixel format's name as a string (`PF_…`), the first mip and
 //! the mip count, then mips whose sizes halve one after another. Each mip is read as written by
@@ -259,7 +259,7 @@ enum Bulk {
     Index,
 }
 
-/// Where a bulk payload with these flags is, the payload starting at \`start\` when it's inline.
+/// Where a bulk payload with these flags is, the payload starting at `start` when it's inline.
 fn placed(flags: u32, start: usize, offset: i64, size: u64) -> MipData {
     let elsewhere = flags & (PAYLOAD_AT_END | SEPARATE_FILE | UNUSED) != 0;
     if flags & (UNUSED | ZLIB) != 0 {
@@ -280,7 +280,7 @@ fn placed(flags: u32, start: usize, offset: i64, size: u64) -> MipData {
     }
 }
 
-/// \`count\` mips read one way, or None when that way doesn't fit.
+/// `count` mips read one way, or None when that way doesn't fit.
 fn mips_as(c: &mut Cur, count: usize, bulk: Bulk, resources: &[Resource]) -> Option<Vec<Mip>> {
     let mut mips = Vec::with_capacity(count);
     for _ in 0..count {
@@ -307,11 +307,12 @@ fn mips_as(c: &mut Cur, count: usize, bulk: Bulk, resources: &[Resource]) -> Opt
             }
             Bulk::CookedIndex | Bulk::Index => {
                 let r = resources.get(usize::try_from(c.i32("bulk index").ok()?).ok()?)?;
+                let start = c.position();
                 if r.flags & (PAYLOAD_AT_END | SEPARATE_FILE | UNUSED) == 0 {
-                    MipData::Missing
-                } else {
-                    placed(r.flags, 0, i64::try_from(r.offset).ok()?, r.size)
+                    // An inline payload follows its index.
+                    c.take(usize::try_from(r.size).ok()?, "mip pixels").ok()?;
                 }
+                placed(r.flags, start, i64::try_from(r.offset).ok()?, r.size)
             }
         };
         let (w, h, d) = (c.i32("mip width").ok()?, c.i32("mip height").ok()?, c.i32("mip depth").ok()?);
@@ -324,7 +325,7 @@ fn mips_as(c: &mut Cur, count: usize, bulk: Bulk, resources: &[Resource]) -> Opt
     halves.then_some(mips)
 }
 
-/// The platform data whose pixel format string starts at \`at\` (its length's first byte), when
+/// The platform data whose pixel format string starts at `at` (its length's first byte), when
 /// what's around it fits.
 fn platform_at(data: &[u8], at: usize, resources: &[Resource]) -> Option<Texture> {
     let mut before = Cur::new(data.get(at.checked_sub(12)?..at)?);
@@ -340,24 +341,33 @@ fn platform_at(data: &[u8], at: usize, resources: &[Resource]) -> Option<Texture
     c.i32("first mip").ok()?;
     let count = usize::try_from(c.i32("mip count").ok()?).ok().filter(|n| (1..=16).contains(n))?;
     let after = c.position();
-    [Bulk::CookedHeader, Bulk::Header, Bulk::CookedIndex, Bulk::Index].into_iter().find_map(|bulk| {
+    let (full_w, full_h) = (width.unsigned_abs(), height.unsigned_abs());
+    // Every way of writing the mips that fits is read; the first mip must also keep the texture's
+    // proportions. When ways that fit disagree, the texture isn't read rather than guessed.
+    let mut fits: Vec<Vec<Mip>> = Vec::new();
+    for bulk in [Bulk::CookedHeader, Bulk::Header, Bulk::CookedIndex, Bulk::Index] {
         let mut m = Cur::new(data.get(at..)?);
         m.take(after, "platform data").ok()?;
-        let mut mips = mips_as(&mut m, count, bulk, resources)?;
-        if mips[0].width > width.unsigned_abs() || mips[0].height > height.unsigned_abs() {
-            return None;
+        let Some(mut mips) = mips_as(&mut m, count, bulk, resources) else { continue };
+        let first = &mips[0];
+        if first.width > full_w || first.height > full_h || u64::from(first.width) * u64::from(full_h) != u64::from(first.height) * u64::from(full_w) {
+            continue;
         }
         for mip in &mut mips {
             if let MipData::Inline(s, _) = &mut mip.data {
                 *s += at;
             }
         }
-        Some(Texture { width: width.unsigned_abs(), height: height.unsigned_abs(), pixel_format: pixel_format.clone(), mips })
-    })
+        if !fits.contains(&mips) {
+            fits.push(mips);
+        }
+    }
+    let mips = (fits.len() == 1).then(|| fits.pop()).flatten()?;
+    Some(Texture { width: full_w, height: full_h, pixel_format, mips })
 }
 
 /// Read a Texture2D export's data when its properties are written without names: the platform
-/// data is found by its shape (see the module's notes). \`resources\` is the package's bulk-data
+/// data is found by its shape (see the module's notes). `resources` is the package's bulk-data
 /// map (empty for Unreal 4).
 pub fn texture_unversioned(data: &[u8], resources: &[Resource]) -> Result<Texture, FormatError> {
     let found = data
@@ -460,6 +470,43 @@ mod tests {
         assert_eq!((t.width, t.pixel_format.as_str(), t.mips.len()), (8, "PF_DXT1", 2));
         assert_eq!(t.mips[1].data, MipData::File { extension: "ubulk", offset: 32, length: 8 });
         assert!(texture_unversioned(&d, &map[..1]).is_err(), "a mip naming a missing map entry doesn't fit");
+    }
+
+    #[test]
+    fn an_index_is_not_misread_as_a_cooked_flag() {
+        // One 4×4 mip as an index into a five-entry map: read as a cooked flag, the same words
+        // would name entry 4 and a 4×1 mip.
+        let mut d = Vec::new();
+        for v in [4i32, 4, 1, 8] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(b"PF_DXT1\0");
+        for v in [0i32, 1, 0, 4, 4, 1, 0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        let map: Vec<Resource> = (0..5).map(|i| Resource { offset: i * 8, size: 8, flags: SEPARATE_FILE }).collect();
+        let t = texture_unversioned(&d, &map).unwrap();
+        assert_eq!((t.mips[0].width, t.mips[0].height), (4, 4));
+        assert_eq!(t.mips[0].data, MipData::File { extension: "ubulk", offset: 0, length: 8 });
+    }
+
+    #[test]
+    fn an_inline_map_entry_is_read_after_its_index() {
+        let mut d = Vec::new();
+        for v in [2i32, 2, 1, 12] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(b"PF_B8G8R8A8\0");
+        for v in [0i32, 1, 0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&[9; 16]);
+        for v in [2i32, 2, 1] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        let t = texture_unversioned(&d, &[Resource { offset: 0, size: 16, flags: 0 }]).unwrap();
+        let MipData::Inline(s, n) = t.mips[0].data else { panic!("{:?}", t.mips[0]) };
+        assert_eq!(&d[s..s + n], &[9; 16]);
     }
 
     #[test]

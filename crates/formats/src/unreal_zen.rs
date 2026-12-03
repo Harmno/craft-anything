@@ -12,12 +12,13 @@
 //! - the names as a batch: a count, the strings' byte length, a hash version, a 64-bit hash per
 //!   name, a two-byte big-endian header per name (top bit: UTF-16; the rest: its length) and the
 //!   strings;
-//! - from Unreal 5.1 a bulk-data map: its byte size, then 32 bytes per entry (offset, duplicate
-//!   offset, size, flags);
+//! - from Unreal 5.1 a bulk-data map: its byte size (from 5.4 after a padding count and that much
+//!   padding), then 32 bytes per entry (offset, duplicate offset, size, flags);
 //! - an export: 72 bytes (serial offset and size, name, outer, class, super, template, a hash,
 //!   object flags and filter flags);
-//! - an export bundle entry: an export's index and a command (create or serialize); the exports'
-//!   data follows the header in serialize order.
+//! - an export bundle entry: an export's index and a command (create or serialize). Up to 5.2 the
+//!   exports' data follows the header in serialize order; from 5.3 each export's serial offset,
+//!   counted from the header's end, says where its data is.
 //!
 //! Unreal 4's IoStore packages (4.25–4.27, before the versioning flag) are refused.
 
@@ -78,13 +79,16 @@ fn names(data: &[u8], at: usize) -> Result<(Vec<String>, usize), FormatError> {
     c.take(count * 8, "name hashes")?;
     let headers = c.take(count * 2, "name headers")?;
     let strings = c.take(bytes, "names")?;
+    let heads: Vec<(bool, usize)> =
+        headers.as_chunks::<2>().0.iter().map(|h| (h[0] & 0x80 != 0, (usize::from(h[0] & 0x7f) << 8) | usize::from(h[1]))).collect();
+    // Wide names may or may not be aligned to two bytes; the strings' byte length says which.
+    let packed: usize = heads.iter().map(|(wide, len)| if *wide { len * 2 } else { *len }).sum();
+    let aligned = packed != bytes;
     let mut s = Cur::new(strings);
     let mut out = Vec::with_capacity(count);
-    for h in headers.as_chunks::<2>().0 {
-        let wide = h[0] & 0x80 != 0;
-        let len = (usize::from(h[0] & 0x7f) << 8) | usize::from(h[1]);
+    for (wide, len) in heads {
         if wide {
-            if !s.position().is_multiple_of(2) {
+            if aligned && !s.position().is_multiple_of(2) {
                 s.take(1, "name alignment")?;
             }
             let units: Vec<u16> = s.take(len * 2, "name")?.as_chunks::<2>().0.iter().map(|u| u16::from_le_bytes(*u)).collect();
@@ -96,8 +100,10 @@ fn names(data: &[u8], at: usize) -> Result<(Vec<String>, usize), FormatError> {
     Ok((out, at + c.position()))
 }
 
-fn mapped(names: &[String], index: u32) -> Option<&str> {
-    names.get((index & 0x3FFF_FFFF) as usize).map(String::as_str)
+/// A mapped name: its entry, and its number (n > 0 is the entry with `_<n-1>` after it).
+fn mapped(names: &[String], index: u32, number: u32) -> Option<String> {
+    let base = names.get((index & 0x3FFF_FFFF) as usize)?;
+    Some(if number == 0 { base.clone() } else { format!("{base}_{}", number - 1) })
 }
 
 /// Read a zen package from its chunk.
@@ -108,8 +114,7 @@ pub fn package(data: &[u8]) -> Result<ZenPackage, FormatError> {
         return Err(FormatError::Unsupported("Unreal 4 IoStore packages (before Unreal 5)".into()));
     }
     let header_size = c.u32("header size")? as usize;
-    let name_index = c.u32("package name")?;
-    c.u32("package name number")?;
+    let name_index = (c.u32("package name")?, c.u32("package name number")?);
     let flags = c.u32("package flags")?;
     c.u32("cooked header size")?;
     if header_size > data.len() {
@@ -119,7 +124,9 @@ pub fn package(data: &[u8]) -> Result<ZenPackage, FormatError> {
     let mut last = None;
     for k in [7usize, 5] {
         match layout(data, fixed, k, versioned == 1, header_size) {
-            Ok((offsets, names, resources)) => return finish(data, &offsets, names, resources, flags, name_index, header_size),
+            Ok((offsets, names, resources)) => {
+                return finish(data, &offsets, names, resources, Summary { flags, name_index, header_size, recorded: k == 7 });
+            }
             Err(e) => last = Some(e),
         }
     }
@@ -150,10 +157,9 @@ fn layout(data: &[u8], fixed: usize, k: usize, versioned: bool, header_size: usi
         return Err(FormatError::Malformed("the names run past the import hashes".into()));
     }
     let mut resources = Vec::new();
-    if end + 8 <= first {
-        let mut r = Cur::new(&data[end..first]);
-        let size = r.i64("bulk data map size")?;
-        if usize::try_from(size).ok().is_some_and(|s| s.is_multiple_of(32) && end + 8 + s == first) {
+    if let Some((at, size)) = bulk_map(data, end, first) {
+        let mut r = Cur::new(&data[at..first]);
+        {
             for _ in 0..size / 32 {
                 let offset = r.i64("bulk offset")?;
                 r.i64("duplicate offset")?;
@@ -167,15 +173,32 @@ fn layout(data: &[u8], fixed: usize, k: usize, versioned: bool, header_size: usi
     Ok((offsets, names, resources))
 }
 
-fn finish(
-    data: &[u8],
-    offsets: &[usize],
-    names: Vec<String>,
-    resources: Vec<Resource>,
+/// Where the bulk-data map's entries start between the names' end and the import hashes, and
+/// their byte size: right after a size (Unreal 5.1–5.3), or after a padding count, that much
+/// padding and a size (from 5.4). None when neither fills the space exactly.
+fn bulk_map(data: &[u8], end: usize, first: usize) -> Option<(usize, usize)> {
+    let i64_at = |at: usize| data.get(at..at.checked_add(8)?).and_then(|b| usize::try_from(i64::from_le_bytes(b.try_into().ok()?)).ok());
+    let fits = |at: usize, size: usize| size.is_multiple_of(32) && at.checked_add(size) == Some(first);
+    let size = i64_at(end)?;
+    if fits(end + 8, size) {
+        return Some((end + 8, size));
+    }
+    let after = end.checked_add(8)?.checked_add(size)?;
+    let padded = i64_at(after)?;
+    fits(after + 8, padded).then_some((after + 8, padded))
+}
+
+/// What the summary's fixed start says about the package.
+struct Summary {
     flags: u32,
-    name_index: u32,
+    name_index: (u32, u32),
     header_size: usize,
-) -> Result<ZenPackage, FormatError> {
+    /// Each export's place in the package is recorded (Unreal 5.3 and later).
+    recorded: bool,
+}
+
+fn finish(data: &[u8], offsets: &[usize], names: Vec<String>, resources: Vec<Resource>, summary: Summary) -> Result<ZenPackage, FormatError> {
+    let Summary { flags, name_index, header_size, recorded } = summary;
     let (export_map, entries, entries_end) = (offsets[2], offsets[3], offsets[4]);
     let span = entries.checked_sub(export_map).ok_or_else(|| FormatError::Malformed("export map".into()))?;
     if !span.is_multiple_of(EXPORT_SIZE) || !(entries_end - entries).is_multiple_of(8) {
@@ -184,12 +207,28 @@ fn finish(
     let mut c = Cur::new(&data[export_map..entries]);
     let mut raw = Vec::with_capacity(span / EXPORT_SIZE);
     for _ in 0..span / EXPORT_SIZE {
-        c.u64("serial offset")?;
+        let offset = c.u64("serial offset")?;
         let size = c.u64("serial size")?;
-        let name = c.u32("export name")?;
-        c.take(EXPORT_SIZE - 20, "export fields")?;
-        let name = mapped(&names, name).ok_or_else(|| FormatError::Malformed(format!("export name {name}")))?.to_string();
-        raw.push((name, usize::try_from(size).map_err(|_| FormatError::Malformed("export size".into()))?));
+        let (name, number) = (c.u32("export name")?, c.u32("export name number")?);
+        c.take(EXPORT_SIZE - 24, "export fields")?;
+        let name = mapped(&names, name, number).ok_or_else(|| FormatError::Malformed(format!("export name {name}")))?;
+        raw.push((name, usize::try_from(size).map_err(|_| FormatError::Malformed("export size".into()))?, offset));
+    }
+    let package_name = mapped(&names, name_index.0, name_index.1).unwrap_or_default();
+    // From Unreal 5.3 each export's data is where its serial offset says, counted from the header's
+    // end; before, the exports follow the header in serialize order.
+    if recorded {
+        let exports = raw
+            .into_iter()
+            .map(|(name, size, offset)| {
+                let start = usize::try_from(offset).ok().and_then(|o| header_size.checked_add(o));
+                match start.filter(|s| s.checked_add(size).is_some_and(|e| e <= data.len())) {
+                    Some(start) => Ok(ZenExport { name, start, size }),
+                    None => Err(FormatError::Truncated(format!("export {name}'s data"))),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(ZenPackage { name: package_name, flags, names, resources, exports });
     }
     let mut placed: Vec<Option<ZenExport>> = vec![None; raw.len()];
     let mut at = header_size;
@@ -200,7 +239,7 @@ fn finish(
         if command != SERIALIZE {
             continue;
         }
-        let (name, size) = raw.get(index).ok_or_else(|| FormatError::Malformed(format!("export bundle names export {index}")))?;
+        let (name, size, _) = raw.get(index).ok_or_else(|| FormatError::Malformed(format!("export bundle names export {index}")))?;
         let end = at.checked_add(*size).filter(|e| *e <= data.len()).ok_or_else(|| FormatError::Truncated(format!("export {name}'s data")))?;
         if let Some(slot) = placed.get_mut(index).filter(|s| s.is_none()) {
             *slot = Some(ZenExport { name: name.clone(), start: at, size: *size });
@@ -208,7 +247,7 @@ fn finish(
         at = end;
     }
     let exports = placed.into_iter().flatten().collect();
-    Ok(ZenPackage { name: mapped(&names, name_index).unwrap_or_default().to_string(), flags, names, resources, exports })
+    Ok(ZenPackage { name: package_name, flags, names, resources, exports })
 }
 
 #[cfg(test)]
@@ -226,7 +265,7 @@ mod tests {
             let rock = p.exports.iter().find(|e| e.name == "T_Rock").unwrap();
             let second = p.exports.iter().find(|e| e.name == "Second").unwrap();
             assert_eq!(&pkg[rock.start..rock.start + rock.size], &[1; 9]);
-            assert!(second.start > rock.start, "the bundle serializes T_Rock first");
+            assert_eq!(&pkg[second.start..second.start + second.size], &[2; 5]);
         }
     }
 
@@ -240,11 +279,33 @@ mod tests {
     fn damaged_packages_are_errors_not_panics() {
         let pkg = unreal_zen_package("T", &[("T", vec![7; 16])], true, &[(0, 8, 0)]);
         for cut in 0..pkg.len() {
-            let _ = package(&pkg[..cut]);
+            assert!(package(&pkg[..cut]).is_err(), "a package cut at {cut} of {} bytes is incomplete", pkg.len());
         }
         let mut old = pkg.clone();
         old[..4].copy_from_slice(&0x1234u32.to_le_bytes());
         assert!(matches!(package(&old), Err(FormatError::Unsupported(_))));
+    }
+
+    #[test]
+    fn the_padded_bulk_data_map_of_unreal_5_4_is_read() {
+        let pkg = unreal_zen_package("T", &[("T", vec![0; 4])], true, &[(0, 64, 0x100)]);
+        let p = package(&pkg).unwrap();
+        // Insert a padding count of 0 before the map's size and move every offset after it.
+        let names_end = pkg.windows(2).position(|w| w == b"/G").unwrap() + "/Game/T".len() + 1;
+        let mut padded = pkg[..names_end].to_vec();
+        padded.extend_from_slice(&0i64.to_le_bytes());
+        padded.extend_from_slice(&pkg[names_end..]);
+        for at in std::iter::once(4).chain((24..52).step_by(4)) {
+            let v = u32::from_le_bytes(padded[at..at + 4].try_into().unwrap()) + 8;
+            padded[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(package(&padded).unwrap().resources, p.resources);
+    }
+
+    #[test]
+    fn numbered_names_keep_their_number() {
+        assert_eq!(mapped(&["T_Icon".into()], 0, 2).as_deref(), Some("T_Icon_1"));
+        assert_eq!(mapped(&["T_Icon".into()], 0, 0).as_deref(), Some("T_Icon"));
     }
 
     #[test]
@@ -259,5 +320,10 @@ mod tests {
         batch.push(0);
         batch.extend_from_slice(&wide);
         assert_eq!(names(&batch, 0).unwrap().0, ["a", "Ä"]);
+        let mut packed = batch.clone();
+        packed[4..8].copy_from_slice(&((1 + wide.len()) as u32).to_le_bytes());
+        let pad = 4 + 4 + 8 + 16 + 4 + 1;
+        packed.remove(pad);
+        assert_eq!(names(&packed, 0).unwrap().0, ["a", "Ä"], "without padding too");
     }
 }

@@ -953,7 +953,8 @@ pub fn unity_crunched_512(dxt5: bool) -> &'static [u8] {
 }
 
 /// An Unreal 5 zen package (the chunk an IoStore container keeps for a .uasset), unversioned,
-/// named /Game/<name>, with these exports' data. The bundle serializes them last to first.
+/// named /Game/<name>, with these exports' data. The bundle serializes them last to first; in the
+/// modern layout their data is stored first to last and found by its recorded serial offset.
 /// `modern`: the summary has seven offsets and a bulk-data map (Unreal 5.3 on); otherwise five
 /// offsets and no map (Unreal 5.0–5.2). `bulk`: the map's (offset, size, flags).
 pub fn unreal_zen_package(name: &str, exports: &[(&str, Vec<u8>)], modern: bool, bulk: &[(u64, u64, u32)]) -> Vec<u8> {
@@ -996,8 +997,17 @@ pub fn unreal_zen_package(name: &str, exports: &[(&str, Vec<u8>)], modern: bool,
     }
     p.extend(batch);
     p.extend(map);
+    let mut offset = 0u64;
+    let offsets: Vec<u64> = exports
+        .iter()
+        .map(|(_, d)| {
+            let o = offset;
+            offset += d.len() as u64;
+            o
+        })
+        .collect();
     for (i, (_, data)) in exports.iter().enumerate() {
-        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&(if modern { offsets[i] } else { 0 }).to_le_bytes());
         p.extend_from_slice(&(data.len() as u64).to_le_bytes());
         p.extend_from_slice(&((i + 1) as u32).to_le_bytes());
         p.extend_from_slice(&[0; 52]);
@@ -1011,8 +1021,10 @@ pub fn unreal_zen_package(name: &str, exports: &[(&str, Vec<u8>)], modern: bool,
         p.extend_from_slice(&1u32.to_le_bytes());
     }
     assert_eq!(p.len(), end);
-    for (_, data) in exports.iter().rev() {
-        p.extend_from_slice(data);
+    if modern {
+        exports.iter().for_each(|(_, data)| p.extend_from_slice(data));
+    } else {
+        exports.iter().rev().for_each(|(_, data)| p.extend_from_slice(data));
     }
     p
 }

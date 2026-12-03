@@ -99,7 +99,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "game_unreal_texture_export",
             "Take a texture out of an Unreal game",
-            "Save a texture of an Unreal Engine game as a PNG, only when the person confirms they may unpack the game (permission: true; they made it or its rights holder allows it). path is the game's .pak (Unreal 4.26-4.27), its IoStore container (an Unreal 5 game's .utoc or .ucas), with `file` the texture's .uasset path inside as game_pak_list or game_iostore_list shows it, or a .uasset already taken out, with its .uexp (and .ubulk) beside it. Packages written without property names (every Unreal 5 one) have their pixels found by the shape of the platform data, which the result says. The largest mip the game ships is saved at `output` (an absolute path that doesn't exist yet). Formats: B8G8R8A8, R8G8B8A8, G8, A8, DXT1, DXT5, BC4, BC5, BC6H (tone-mapped to 8 bits) and BC7; others (ASTC…) are refused by name, as are Oodle-compressed and encrypted containers and paks, and Unreal 5 packages taken out of their container.",
+            "Save a texture of an Unreal Engine game as a PNG, only when the person confirms they may unpack the game (permission: true; they made it or its rights holder allows it). path is the game's .pak (Unreal 4.26-4.27), its IoStore container (an Unreal 5 game's .utoc or .ucas), with `file` the texture's .uasset path inside as game_pak_list or game_iostore_list shows it, or a .uasset already taken out, with its .uexp (and .ubulk) beside it. Packages written without property names (unversioned properties, as Unreal 5 games are usually cooked) have their pixels found by the shape of the platform data, which the result says. The largest mip the game ships is saved at `output` (an absolute path that doesn't exist yet). Formats: B8G8R8A8, R8G8B8A8, G8, A8, DXT1, DXT5, BC4, BC5, BC6H (tone-mapped to 8 bits) and BC7; others (ASTC…) are refused by name, as are Oodle-compressed and encrypted containers and paks, and Unreal 5 packages taken out of their container.",
             "Save a picture from an Unreal game you may unpack as a PNG.",
             Toolset::Formats,
             Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -1101,7 +1101,11 @@ fn open_iostore(ctx: &Ctx<'_>, raw: &str) -> Result<IoStore, ToolError> {
         return Err(ToolError::new(ErrorCode::OverLimit, format!("{name} is {len} bytes; the limit is {MAX_INDEX}")));
     }
     ctx.report(None, format!("Reading {name}"));
-    let data = std::fs::read(&utoc).map_err(|e| ToolError::io(utoc.display(), e))?;
+    let mut data = Vec::new();
+    File::open(&utoc).and_then(|f| f.take(MAX_INDEX + 1).read_to_end(&mut data)).map_err(|e| ToolError::io(utoc.display(), e))?;
+    if data.len() as u64 > MAX_INDEX {
+        return Err(ToolError::new(ErrorCode::OverLimit, format!("{name} is over {MAX_INDEX} bytes")));
+    }
     let toc = unreal_iostore::toc(&data).map_err(|e| format_err(e, "an IoStore table of contents"))?;
     if toc.header.flags.encrypted {
         return Err(ToolError::unsupported(format!("{name} is encrypted, so its files can't be read without the game's AES key.")));
@@ -1134,8 +1138,8 @@ fn chunk_bytes(store: &IoStore, file: &unreal_iostore::File, cancel: &CancelToke
             }
             other => return Err(ToolError::unsupported(format!("{shown_name} is compressed with {other}, which isn't read here."))),
         }
-        if u64::from(piece.compressed_size) > MAX_BLOCK || u64::from(piece.uncompressed_size) > MAX_BLOCK {
-            return Err(damaged(format!("a block of {shown_name} is larger than {MAX_BLOCK} bytes")));
+        if u64::from(piece.compressed_size) > MAX_BLOCK || piece.uncompressed_size > store.toc.header.block_size.max(1) {
+            return Err(damaged(format!("a block of {shown_name} is larger than the container's blocks")));
         }
         if open.as_ref().is_none_or(|o| o.0 != piece.partition) {
             let path = if piece.partition == 0 {
@@ -1153,13 +1157,19 @@ fn chunk_bytes(store: &IoStore, file: &unreal_iostore::File, cancel: &CancelToke
             return Err(damaged(format!("a block of {shown_name} lies outside {}", path.display())));
         }
         let raw = read_at(f, path, piece.offset, u64::from(piece.compressed_size))?;
-        if piece.method.eq_ignore_ascii_case("none") {
-            out.extend_from_slice(raw.get(..piece.uncompressed_size as usize).unwrap_or(&raw));
+        let block = if piece.method.eq_ignore_ascii_case("none") {
+            raw.get(..piece.uncompressed_size as usize).map(<[u8]>::to_vec)
         } else {
-            let block = craft_anything_formats::firmware::inflate(&raw, true, u64::from(piece.uncompressed_size), true)
-                .map_err(|err| damaged(format!("a block of {shown_name} didn't inflate ({err})")))?;
-            out.extend(block.data.unwrap_or_default());
-        }
+            craft_anything_formats::firmware::inflate(&raw, true, u64::from(piece.uncompressed_size), true)
+                .map_err(|err| damaged(format!("a block of {shown_name} didn't inflate ({err})")))?
+                .data
+        };
+        // Every block must come out at the size the table of contents gives it, so a short one
+        // can't shift the blocks after it.
+        let block = block
+            .filter(|b| b.len() == piece.uncompressed_size as usize)
+            .ok_or_else(|| damaged(format!("a block of {shown_name} is shorter than its table of contents says")))?;
+        out.extend(block);
     }
     let end = plan.skip.saturating_add(usize::try_from(plan.length).unwrap_or(usize::MAX));
     let bytes = out.get(plan.skip..end).ok_or_else(|| damaged(format!("{shown_name}'s blocks hold less than its chunk says")))?.to_vec();
@@ -1261,18 +1271,45 @@ pub(super) fn unreal_export(ctx: &mut Ctx<'_>, path: &str, file: Option<&str>, c
     };
     ctx.report(None, format!("Reading {shown_name}"));
     let missing = |ext: &str| {
-        ToolError::new(ErrorCode::NotFound, format!("There's no .{ext} for {shown_name}."))
-            .with_remediation(format!("A cooked {what} is a .uasset with a .uexp beside it; game_pak_list shows what the pak holds."))
+        let how = if iostore {
+            "game_iostore_list shows what the container holds.".to_string()
+        } else {
+            format!("A cooked {what} is a .uasset with a .uexp beside it; game_pak_list shows what the pak holds.")
+        };
+        ToolError::new(ErrorCode::NotFound, format!("There's no .{ext} for {shown_name}.")).with_remediation(how)
     };
     let uasset = source.part("uasset", &cancel)?.ok_or_else(|| missing("uasset"))?;
     if let PackageSource::IoStore { stem, .. } = &source {
         let zen = unreal_zen::package(&uasset).map_err(|e| format_err(e, "an Unreal 5 package"))?;
         let base = stem.rsplit('/').next().unwrap_or(stem);
-        let chosen = zen.exports.iter().find(|e| e.name.eq_ignore_ascii_case(base)).or_else(|| zen.exports.iter().find(|e| e.size > 0)).cloned();
-        let chosen = chosen.ok_or_else(|| ToolError::unsupported(format!("{shown_name} has no exports with data.")))?;
+        let unversioned = zen.unversioned();
+        // Classes aren't named without the game's script hashes: the export named like the package
+        // is taken when it reads as a texture, otherwise the one export that does.
+        let reads = |e: &unreal_zen::ZenExport| {
+            uasset.get(e.start..e.start + e.size).is_some_and(|d| {
+                if unversioned { unreal_texture::texture_unversioned(d, &zen.resources).is_ok() } else { unreal_texture::texture(d, &zen.names).is_ok() }
+            })
+        };
+        let named = zen.exports.iter().find(|e| e.name.eq_ignore_ascii_case(base) && reads(e));
+        let chosen = match named {
+            Some(e) => e.clone(),
+            None => {
+                let textures: Vec<&unreal_zen::ZenExport> = zen.exports.iter().filter(|e| e.size > 0 && reads(e)).collect();
+                match textures.as_slice() {
+                    [one] => (*one).clone(),
+                    [] => return Err(ToolError::unsupported(format!("{shown_name} holds no texture that can be read here."))),
+                    many => {
+                        let names: Vec<&str> = many.iter().map(|e| e.name.as_str()).collect();
+                        return Err(ToolError::unsupported(format!(
+                            "{shown_name} holds several textures ({}) and none is named like the package.",
+                            names.join(", ")
+                        )));
+                    }
+                }
+            }
+        };
         let data = uasset.get(chosen.start..chosen.start + chosen.size).ok_or_else(|| damaged(format!("a {what}'s data lies outside its package")))?.to_vec();
         let export = unreal_texture::Export { name: chosen.name, class: String::new(), serial_offset: chosen.start as u64, serial_size: chosen.size as u64 };
-        let unversioned = zen.unversioned();
         return Ok(UnrealExport { source, shown_name, names: zen.names, export, data, unversioned, resources: zen.resources });
     }
     let uexp = source.part("uexp", &cancel)?.ok_or_else(|| missing("uexp"))?;
@@ -2470,7 +2507,7 @@ mod tests {
             json!({"path": dir.path().join("Lone.utoc"), "file": "Game/Content/T_Icon.uasset", "output": out("s.wav"), "permission": true}),
             CallOptions::new(Caller::Mcp),
         );
-        assert!(err.is_err(), "sounds aren't read from IoStore containers yet");
+        assert!(err.unwrap_err().message.contains("IoStore container"), "sounds aren't read from IoStore containers yet");
     }
 
     #[test]
