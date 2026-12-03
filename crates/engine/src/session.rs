@@ -149,10 +149,11 @@ impl Session {
 
     /// A session for one piece of work from the saved settings, for when the session it works
     /// beside is busy ([`crate::Engine::for_a_run`]); `config_dir` is where they were read from.
+    /// Leaves `settings_stamp` unknown (`None`) because `settings` was read before this call, so
+    /// the first reload re-reads `config.toml` instead of pairing older settings with a newer
+    /// file's stamp.
     pub fn for_a_run_from(settings: Settings, config_dir: Option<std::path::PathBuf>, deep_for_run: Option<bool>) -> Session {
-        let stamp_path = config_dir.as_deref().map(|d| d.join("config.toml")).unwrap_or_else(crate::settings::Settings::path);
-        let settings_stamp = crate::settings::file_stamp(&stamp_path);
-        Session { settings, config_dir, deep_for_run, settings_stamp, ..Default::default() }
+        Session { settings, config_dir, deep_for_run, settings_stamp: None, ..Default::default() }
     }
 
     /// Take on what the person changes in the app while this session works: settings and what
@@ -161,12 +162,9 @@ impl Session {
     /// would read inside the original for a build recorded as Clean room.
     pub fn follow(&mut self, app: &Session) {
         use craft_anything_engines::assets::AssetProviders;
-        let chromium_changed = self.settings.engines.tools.chromium != app.settings.engines.tools.chromium;
+        self.drop_site_browser_if_chromium_changed(&app.settings);
         self.settings.clone_from(&app.settings);
         self.settings_stamp = app.settings_stamp;
-        if chromium_changed {
-            self.ext.remove::<crate::tools::website_tools::SiteBrowser>();
-        }
         if let Some(plugins) = app.ext.get::<crate::plugins::Plugins>() {
             self.ext.insert(plugins);
         }
@@ -202,18 +200,23 @@ impl Session {
         self.settings_rev = self.settings_rev.wrapping_add(1);
     }
 
+    /// Drop any cached website browser when `next` selects a different Chromium binary than
+    /// `self.settings`.
+    pub fn drop_site_browser_if_chromium_changed(&mut self, next: &Settings) {
+        if next.engines.tools.chromium != self.settings.engines.tools.chromium {
+            self.ext.remove::<crate::tools::website_tools::SiteBrowser>();
+        }
+    }
+
     /// Apply settings saved by a child run engine (`Engine::for_a_run`) back into this app session,
     /// preserving runtime-only flags and dropping any cached browser if `chromium` changed.
     pub(crate) fn apply_saved_settings(&mut self, mut next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
         next.engines.only_configured = self.settings.engines.only_configured;
         next.not_loaded.clone_from(&self.settings.not_loaded);
-        let chromium_changed = next.engines.tools.chromium != self.settings.engines.tools.chromium;
+        self.drop_site_browser_if_chromium_changed(&next);
         self.settings = next;
         self.settings_stamp = stamp;
         self.settings_rev = self.settings_rev.wrapping_add(1);
-        if chromium_changed {
-            self.ext.remove::<crate::tools::website_tools::SiteBrowser>();
-        }
     }
 
     /// Re-read `config.toml` when it exists and its `(mtime, len)` changed since this session last
@@ -238,22 +241,14 @@ impl Session {
                 return false;
             }
         };
-        let mut next = match crate::settings::read_settings(&text) {
+        let next = match crate::settings::read_settings(&text) {
             Ok(settings) => settings,
             Err(e) => {
                 log::warn!("couldn't reload {}: {e}", path.display());
                 return false;
             }
         };
-        next.engines.only_configured = self.settings.engines.only_configured;
-        next.not_loaded.clone_from(&self.settings.not_loaded);
-        let chromium_changed = next.engines.tools.chromium != self.settings.engines.tools.chromium;
-        self.settings = next;
-        self.settings_stamp = Some(stamp);
-        self.settings_rev = self.settings_rev.wrapping_add(1);
-        if chromium_changed {
-            self.ext.remove::<crate::tools::website_tools::SiteBrowser>();
-        }
+        self.apply_saved_settings(next, Some(stamp));
         true
     }
 
@@ -866,5 +861,37 @@ mod tests {
         session.open_project(project).unwrap();
         assert_eq!(session.target(&id_a).unwrap().annotations.names.get(&0x1004).map(String::as_str), Some("edited_in_memory"));
         assert!(!session.target(&id_a).unwrap().annotations.names.contains_key(&0x1000));
+    }
+
+    /// Settings passed into `Session::for_a_run_from` were read earlier by the caller; leaving the
+    /// stamp unknown ensures a write between that read and the first refresh is picked up instead
+    /// of pairing older settings with the newer file's stamp.
+    #[test]
+    fn for_a_run_from_picks_up_file_changed_before_first_refresh() {
+        let dir = crate::testing::temp_dir();
+        let path = dir.join("config.toml");
+
+        let mut settings_a = Settings::default();
+        settings_a.engines.tools.chromium = Some(std::path::PathBuf::from("/nowhere/chromium-a"));
+        settings_a.save_to(&path).unwrap();
+        let read_a = Settings::load_from(&path);
+
+        // File changes to B between the caller's read of A and constructing the run session.
+        let mut settings_b = Settings::default();
+        settings_b.engines.tools.chromium = Some(std::path::PathBuf::from("/nowhere/chromium-b"));
+        settings_b.save_to(&path).unwrap();
+
+        let mut session = Session::for_a_run_from(read_a, Some(dir.clone()), Some(false));
+        assert!(session.settings_stamp().is_none(), "stamp starts unknown for caller-read settings");
+        assert!(session.reload_settings_if_changed(), "first refresh reads the newer file on disk");
+        assert_eq!(session.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/chromium-b")));
+        assert!(!session.reload_settings_if_changed(), "subsequent refresh skips the unchanged file");
+
+        // Normal no-write case: settings B passed in, file unchanged, first refresh keeps B cleanly.
+        let read_b = Settings::load_from(&path);
+        let mut unchanged = Session::for_a_run_from(read_b, Some(dir), Some(false));
+        assert!(unchanged.reload_settings_if_changed());
+        assert_eq!(unchanged.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/chromium-b")));
+        assert!(!unchanged.reload_settings_if_changed());
     }
 }

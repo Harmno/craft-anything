@@ -645,11 +645,8 @@ fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
     let next = with_setting(&ctx.session.settings, &p.key, p.value)?;
     let path = ctx.session.settings_path();
     next.save_to(&path)?;
-    let chromium_changed = next.engines.tools.chromium != ctx.session.settings.engines.tools.chromium;
+    ctx.session.drop_site_browser_if_chromium_changed(&next);
     ctx.session.settings = next;
-    if chromium_changed {
-        ctx.session.ext.remove::<super::website_tools::SiteBrowser>();
-    }
     ctx.session.refresh_settings_stamp();
     Ok(ToolOutput::Value(json!({"set": p.key, "path": path.display().to_string()})))
 }

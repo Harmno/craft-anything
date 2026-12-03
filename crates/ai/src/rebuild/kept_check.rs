@@ -51,8 +51,12 @@ impl Worker {
         let mut current = ws.clone();
         current.manifest.website_language = Workspace::open(&ws.root)?.manifest.website_language;
         let ws = &current;
+        // Sync settings written on disk (e.g. by the builder's MCP process) before computing the
+        // reuse key so the key and the checks read the same build settings and plugins.
+        self.engine.reload_settings_if_changed();
         let extra = {
             let session = self.engine.session();
+            let build = &session.settings.build;
             // The folder too: a copy of the project has none of the build outputs the round checked.
             let mut extra = vec![
                 ws.root.display().to_string(),
@@ -60,6 +64,9 @@ impl Worker {
                 ws.manifest.stack.clone(),
                 format!("clean_room={}", session.clean_room()),
                 format!("website_language={:?}", ws.manifest.website_language),
+                format!("a11y_floor={:?}", build.a11y_floor),
+                format!("web_widths={:?}", build.widths()),
+                format!("picture_good_enough={:?}", build.picture_good_enough),
             ];
             extra.extend(plugin_ids(&session, kind));
             extra
@@ -86,5 +93,60 @@ impl Worker {
         let after = if all_worked(&results) { ws.check_fingerprint(&mut kept.files, &extra, &self.stop).ok() } else { None };
         kept.kept = after.map(|key| (key, results.clone()));
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_engine::{CallOptions, Caller, Engine, Session, Settings};
+    use std::cell::Cell;
+
+    #[test]
+    fn turning_a11y_floor_on_invalidates_a_kept_check_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "Site", "Rebuild this website", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("index.html"), "<!doctype html><html><body>Hi</body></html>").unwrap();
+
+        let cfg = tempfile::tempdir().unwrap();
+        let mut s = Session::isolated(cfg.path());
+        s.settings.build.a11y_floor = false;
+        s.settings.save_to(&s.settings_path()).unwrap();
+        s.refresh_settings_stamp();
+        let app = Engine::shared(s, Vec::new());
+        let run = app.for_a_run(|| Session::isolated(cfg.path()));
+
+        let mut worker = crate::rebuild::tests::check_worker(&ws, false);
+        worker.engine = run;
+        let website = kinds::website::WebsiteKind;
+
+        let calls = Cell::new(0);
+        let check = |round| {
+            worker
+                .checks_unless_unchanged(&ws, &website, round, |_| {
+                    calls.set(calls.get() + 1);
+                    let floor = worker.engine.session().settings.build.a11y_floor;
+                    Ok(vec![CheckResult::new(CheckResult::WEB_VISUAL, round, true, format!("a11y_floor={floor}"))])
+                })
+                .unwrap()
+        };
+
+        assert_eq!(check(1)[0].note, "a11y_floor=false");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(check(2)[0].note, "a11y_floor=false");
+        assert_eq!(calls.get(), 1, "unchanged build settings reuse the passing round");
+
+        // Another process turns `build.a11y_floor` on in config.toml while app files stay unchanged.
+        let mut mcp_session = Session::isolated(cfg.path());
+        mcp_session.settings = Settings::load_from(&mcp_session.settings_path());
+        mcp_session.refresh_settings_stamp();
+        Engine::new(mcp_session).call("settings_set", serde_json::json!({"key": "build.a11y_floor", "value": true}), CallOptions::new(Caller::Mcp)).unwrap();
+
+        let after = check(3);
+        assert_eq!(calls.get(), 2, "turning a11y_floor on must re-run checks instead of reusing the kept round");
+        assert_eq!(after[0].note, "a11y_floor=true");
+        check(4);
+        assert_eq!(calls.get(), 2, "the new passing round stands while settings stay unchanged");
     }
 }
