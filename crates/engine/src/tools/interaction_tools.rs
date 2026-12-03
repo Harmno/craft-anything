@@ -687,6 +687,15 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
         return vec![kind_of(ws, tool, input)];
     }
     let command = input.get("command").and_then(Value::as_str).unwrap_or_default();
+    // The agent's Bash is a POSIX shell on Windows too; a shell that may be either is read both ways.
+    let escapes = cfg!(not(windows)) || matches!(CommandShell::of_tool(tool), Some(CommandShell::Posix | CommandShell::Unknown));
+    let joined;
+    let command = if escapes {
+        joined = joined_lines(command);
+        joined.as_str()
+    } else {
+        command
+    };
     let c = command.to_ascii_lowercase();
     let mut kinds = Vec::new();
     if publishes(&c) {
@@ -705,7 +714,7 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     // isn't `/users/x`.
     let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
     let names_delete = DELETES.iter().any(|k| c.contains(k) || plain.contains(k)) || shell_words_spoken(command).iter().any(|word| names_a_delete(&word.text));
-    if names_delete && deletes_outside(command, ws, from) {
+    if names_delete && deletes_outside(command, ws, from, escapes) {
         kinds.push(ActionKind::DeleteOutside);
     }
     if kinds.is_empty() {
@@ -1245,7 +1254,16 @@ fn windows_normalizes(path: &str) -> bool {
 /// does with the paths it is given, shell state inherited from outside the command isn't modelled,
 /// a nested shell that also deletes is refused rather than parsed, and a path can change between
 /// this check and the delete (a build command is checked again just before it runs).
-fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -> bool {
+/// `escapes`: the shell removes a backslash before opening a path (a POSIX shell, Git Bash on
+/// Windows too); cmd keeps it as a separator.
+fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, escapes: bool) -> bool {
+    let joined;
+    let command = if escapes {
+        joined = joined_lines(command);
+        joined.as_str()
+    } else {
+        command
+    };
     let words = shell_words_spoken(command);
     let plain: String = command.chars().filter(|ch| !matches!(ch, '\\' | '"' | '\'' | '^')).collect::<String>().to_ascii_lowercase();
     let text_delete = DELETES.iter().any(|k| plain.contains(k)) || words.iter().any(|word| names_a_delete(&word.text));
@@ -1340,9 +1358,9 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             {
                 return true;
             }
-            // On Unix a backslash escapes the next character; a path written with one can't be
-            // compared lexically with what the shell opens. Windows uses it as a separator.
-            if cfg!(not(windows)) && dir.contains('\\') {
+            // In a POSIX shell a backslash escapes the next character; a path written with one
+            // can't be compared lexically with what the shell opens. cmd uses it as a separator.
+            if escapes && words.get(i + 1).is_some_and(removes_a_backslash) {
                 return true;
             }
             // Windows drops trailing dots and spaces, so the text path isn't the folder opened.
@@ -1464,9 +1482,9 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
             // A quoted script (`eval`, `sh -c`) hides its own commands; its folder is unknown.
             return true;
         }
-        if cfg!(not(windows)) && !delete_word && tok.contains('\\') && (tok.contains("..") || absolute || tok.contains(['/', '.'])) {
-            // On Unix the shell removes the backslash before opening the path; comparing the
-            // written spelling would check a different file.
+        if escapes && !delete_word && removes_a_backslash(&words[i]) && (tok.contains("..") || absolute || tok.contains(['/', '.'])) {
+            // A POSIX shell removes the backslash before opening the path (`.\./x` is `../x`);
+            // comparing the written spelling would check a different file.
             return true;
         }
         if text_delete && segment_delete && !delete_word && !absolute && !tok.starts_with('-') && !redirection && !cwd_known {
@@ -1559,8 +1577,37 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>) -
 
 /// Whether a command's delete operands reach outside, from the folder it will run in. Used again
 /// immediately before a build command runs.
+/// The command as a POSIX shell reads it after joining its line continuations: a backslash before
+/// a line break goes, with the line break, outside single quotes (`r\<newline>m` is `rm`).
+fn joined_lines(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                quote = (c != '\'').then_some('\'');
+                out.push(c);
+            }
+            _ if c == '\\' => match chars.next() {
+                Some('\n') => {}
+                next => out.extend([Some(c), next].into_iter().flatten()),
+            },
+            Some(_) => {
+                quote = (c != '"').then_some('"');
+                out.push(c);
+            }
+            None => {
+                quote = matches!(c, '"' | '\'').then_some(c);
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path) -> bool {
-    deletes_outside(command, Some(ws), Some(from))
+    deletes_outside(command, Some(ws), Some(from), CommandShell::for_build_commands() == CommandShell::Posix)
 }
 
 /// A shell word and whether any part of it was quoted, so a quoted `&&` stays an argument
@@ -1569,6 +1616,14 @@ pub(crate) fn command_deletes_outside(command: &str, ws: &Workspace, from: &Path
 struct ShellWord {
     text: String,
     quoted: bool,
+    /// A backslash outside quotes, which a POSIX shell removes (`.\./x` is `../x`).
+    escaped: bool,
+}
+
+/// Whether a POSIX shell may open a different path than `word` spells, by removing a backslash.
+/// On Windows a quoted path keeps its backslashes (`"C:\x"`), so only an unquoted one counts.
+fn removes_a_backslash(word: &ShellWord) -> bool {
+    word.text.contains('\\') && (cfg!(not(windows)) || word.escaped)
 }
 
 /// A command's arguments the way a shell reads them: quoted text (`"a b"`, `'a b'`) and an escaped
@@ -1578,6 +1633,7 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
+    let mut escaped = false;
     let mut started = false;
     let mut quote: Option<char> = None;
     let mut chars = command.chars().peekable();
@@ -1598,19 +1654,21 @@ fn shell_words_spoken(command: &str) -> Vec<ShellWord> {
             }
             None if c.is_whitespace() => {
                 if started {
-                    words.push(ShellWord { text: std::mem::take(&mut word), quoted });
+                    words.push(ShellWord { text: std::mem::take(&mut word), quoted, escaped });
                     quoted = false;
+                    escaped = false;
                     started = false;
                 }
             }
             None => {
+                escaped |= c == '\\';
                 word.push(c);
                 started = true;
             }
         }
     }
     if started {
-        words.push(ShellWord { text: word, quoted });
+        words.push(ShellWord { text: word, quoted, escaped });
     }
     words
 }
@@ -2027,6 +2085,11 @@ mod tests {
             format!("head \"{beside}/craft.json\""),
         ];
         for cmd in &allowed {
+            if cfg!(windows) && cmd.contains(CMD_SPECIAL) {
+                // On Windows a command cmd reads differently is never taken as a read (reads_only_in).
+                assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::System], "{cmd}");
+                continue;
+            }
             assert_eq!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})), [ActionKind::Commands], "{cmd}");
             assert_eq!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Allow, "{cmd}");
         }
@@ -2737,7 +2800,6 @@ mod tests {
             "builtin cd && r^m -rf Documents",
             "find . -execdir rm -rf Documents",
             "cd app \\&& rm -rf reports",
-            "rm -rf reports/v\\ictim",
             "bash -c 'cd ~ && rm -rf Documents'",
             "sh -c 'rm -rf Documents'",
             "cmd /c del Documents",
@@ -2778,6 +2840,22 @@ mod tests {
         }
         let moved = format!("cd ./a && mv {}/app/a link && rm -rf ../Documents", w.root.display());
         assert!(command_deletes_outside(&moved, &w, &w.app_dir()), "{moved}");
+        // #2746: the agent's Bash removes a backslash on Windows too, so `.\./victim` is `../victim`.
+        for cmd in [
+            "rm -rf reports/v\\ictim",
+            "rm -rf .\\./victim",
+            "cd app && rm -rf .\\./.\\./victim",
+            // Bash joins a line continuation first, also inside double quotes; a quoted line break stays.
+            "builtin cd && r\\\nm -rf Documents",
+            "builtin cd && \"r\\\nm\" -rf Documents",
+            "builtin cd && rm -rf \"r\nm\"",
+        ] {
+            assert!(kinds_of(Some(&w), "Bash", &json!({"command": cmd})).contains(&ActionKind::DeleteOutside), "{cmd}");
+        }
+        // Build commands run in a POSIX shell there, which removes the backslash too.
+        if cfg!(not(windows)) {
+            assert!(command_deletes_outside("rm -rf reports/v\\ictim", &w, &w.app_dir()));
+        }
         for cmd in [
             "rm -rf Documents",
             "echo hi && rm -rf Documents",
@@ -2839,9 +2917,9 @@ mod tests {
     #[test]
     fn auto_mode_keeps_relative_deletes_without_a_move() {
         for cmd in ["rm -rf dist", "rm -rf dist; npm run build", "rm -rf dist | tee log", "rm -rf dist &", "(rm -rf dist)"] {
-            assert!(!deletes_outside(cmd, None, None), "{cmd}");
+            assert!(!deletes_outside(cmd, None, None, true), "{cmd}");
         }
-        assert!(deletes_outside("rm -rf ../dist", None, None));
+        assert!(deletes_outside("rm -rf ../dist", None, None, true));
     }
 
     #[test]
