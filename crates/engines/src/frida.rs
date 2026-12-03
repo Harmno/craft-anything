@@ -48,6 +48,12 @@ impl Selector {
     /// Build the device-selection CLI arguments. Returns an error if neither or both are set, or if
     /// a value fails validation.
     pub fn args(&self) -> Result<Vec<OsString>, ToolError> {
+        let v = self.tokens()?;
+        refuse_options_files(&v)?;
+        Ok(v)
+    }
+
+    fn tokens(&self) -> Result<Vec<OsString>, ToolError> {
         match (&self.device_id, &self.remote) {
             (Some(id), None) => {
                 validate_device_id(id)?;
@@ -246,6 +252,7 @@ impl Frida {
         args.push(OsStr::new("-l").into());
         args.push(script_file.as_os_str().to_owned());
         args.push(OsStr::new("-q").into());
+        refuse_options_files(&args)?;
         self.proc(&self.path, INSTALL).args(args).run()
     }
 }
@@ -287,6 +294,7 @@ impl Frida {
             args.push(OsStr::new("--").into());
             args.extend(argv.iter().map(OsString::from));
         }
+        refuse_options_files(&args)?;
         Process::new(&self.path)
             .args(args)
             .stdin(StdinMode::Piped)
@@ -299,6 +307,21 @@ impl Frida {
             .remediation(INSTALL)
             .spawn()
     }
+}
+
+/// Whether `arg` makes Frida read a file of its own options: it looks for these anywhere in its
+/// arguments, even after "--" and in place of an option's value.
+pub fn reads_options_file(arg: &OsStr) -> bool {
+    arg == "-O" || arg == "--options-file" || arg.to_str().is_some_and(|a| a.starts_with("--options-file="))
+}
+
+/// Refuse arguments that would make Frida read a file of options. The value isn't named, since it
+/// can be a token.
+fn refuse_options_files(args: &[OsString]) -> Result<(), ToolError> {
+    if args.iter().any(|a| reads_options_file(a)) {
+        return Err(ToolError::invalid("an argument would make Frida read a file of options (-O or --options-file), so Frida wasn't started"));
+    }
+    Ok(())
 }
 
 /// How a script run attaches to its target.
