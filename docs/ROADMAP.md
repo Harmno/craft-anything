@@ -905,9 +905,10 @@ Owner: open · Status: todo
       after its picture was made says the picture is saved and paid for, and gives its `app/` path
       as `image` so a retry doesn't pay for another picture
       — claimed: AlexJoaquimPereira, branch bugfix/r5.5-fal-generation-timeout
-- [ ] A paid generation that may have been billed isn't counted against the project's asset budget,
+- [x] A paid generation that may have been billed isn't counted against the project's asset budget,
       because cost is recorded only when the file is saved: charge the estimate when the POST may
       have been billed, so the budget matches what fal charged
+      — claimed: Agapenordev, branch bugfix/r5.5-charge-possibly-billed-assets
 - [x] Each build has an engine of its own: sharing the app's session, whose `attach` points
       at whichever project started last, sent a build's files and asset spending to the wrong project
       (`build.parallel` is 2 by default). It takes on settings and project permissions from the
