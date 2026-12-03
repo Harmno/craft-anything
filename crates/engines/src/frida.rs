@@ -271,12 +271,9 @@ impl Frida {
                 args.push(OsStr::new("-p").into());
                 args.push(OsString::from(pid.to_string()));
             }
-            Attach::Spawn { program, argv } => {
+            Attach::Spawn { program, .. } => {
                 args.push(OsStr::new("-f").into());
                 args.push(program.as_os_str().to_owned());
-                for a in argv {
-                    args.push(OsString::from(a));
-                }
                 args.push(OsStr::new("--pause").into());
                 args.push(OsStr::new("--kill-on-exit").into());
             }
@@ -284,6 +281,12 @@ impl Frida {
         args.push(OsStr::new("-l").into());
         args.push(script_file.as_os_str().to_owned());
         args.push(OsStr::new("--no-auto-reload").into());
+        // The program's own arguments go after "--", so one that starts with "-" isn't read as
+        // Frida's.
+        if let Attach::Spawn { argv, .. } = attach {
+            args.push(OsStr::new("--").into());
+            args.extend(argv.iter().map(OsString::from));
+        }
         Process::new(&self.path)
             .args(args)
             .stdin(StdinMode::Piped)

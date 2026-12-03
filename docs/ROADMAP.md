@@ -2794,7 +2794,7 @@ An open lane: anyone may take these at any time.
 ### R3.3 Frida sessions for real
 Owner: open · Status: in progress
 - [x] Replace the in-memory session bookkeeping with real attach, resume and detach: a session is
-      one live `frida` console (stdin a pipe we own, every line kept) that attaches or spawns paused
+      one live `frida` console (stdin a pipe we own; its last 20 000 lines, at most 16 MiB, kept) that attaches or spawns paused
       (`--pause --kill-on-exit`); scripts load from one file it reloads (auto-reload off), each step
       ends at a marker the console echoes, `frida_session_continue` sends `%resume`,
       `frida_session_show` returns what hooks printed since the last look, and ending it exits the
