@@ -9,7 +9,7 @@
 //! the CLI as process arguments. It is never logged, returned, or placed in evidence.
 
 use craft_anything_evidence::{ErrorCode, ToolError};
-use craft_anything_platform::process::{Cancel, Output, Process};
+use craft_anything_platform::process::{Cancel, Output, Process, RunningProcess, StdinMode};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -247,6 +247,54 @@ impl Frida {
         args.push(script_file.as_os_str().to_owned());
         args.push(OsStr::new("-q").into());
         self.proc(&self.path, INSTALL).args(args).run()
+    }
+}
+
+impl Frida {
+    /// Start Frida's console on the target and keep it running: a live session. Its stdin is a
+    /// pipe for console commands (`%reload`, `%resume`, expressions, `exit`), and every line it
+    /// prints goes to `on_line`. `script_file` is loaded at the start and again on `%reload`
+    /// (never on its own when the file changes). A spawned program stays paused until `%resume`,
+    /// and is ended when the console exits; an attached process is only detached. The wall
+    /// deadline set with [`Frida::timeout`] bounds the whole session. A cancel set on this handle
+    /// isn't used: the session outlives the call that starts it.
+    pub fn console(
+        &self,
+        selector: &Selector,
+        attach: &Attach,
+        script_file: &Path,
+        on_line: impl Fn(&str) + Send + Sync + Clone + 'static,
+    ) -> Result<RunningProcess, ToolError> {
+        let mut args = selector.args()?;
+        match attach {
+            Attach::Pid(pid) => {
+                args.push(OsStr::new("-p").into());
+                args.push(OsString::from(pid.to_string()));
+            }
+            Attach::Spawn { program, argv } => {
+                args.push(OsStr::new("-f").into());
+                args.push(program.as_os_str().to_owned());
+                for a in argv {
+                    args.push(OsString::from(a));
+                }
+                args.push(OsStr::new("--pause").into());
+                args.push(OsStr::new("--kill-on-exit").into());
+            }
+        }
+        args.push(OsStr::new("-l").into());
+        args.push(script_file.as_os_str().to_owned());
+        args.push(OsStr::new("--no-auto-reload").into());
+        Process::new(&self.path)
+            .args(args)
+            .stdin(StdinMode::Piped)
+            .timeout(self.wall)
+            .stdout_cap(256 * 1024)
+            .stderr_cap(256 * 1024)
+            .on_stdout_line(on_line.clone())
+            .on_stderr_line(on_line)
+            .label("frida")
+            .remediation(INSTALL)
+            .spawn()
     }
 }
 
